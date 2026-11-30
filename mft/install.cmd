@@ -1,5 +1,5 @@
 @echo off
-rem install.cmd - register the DroidVM virtio-media H.264 MFT(s).
+rem Register the DroidVM video transforms from the supplied package directory.
 rem
 rem Run from an elevated command prompt.  Each DLL registers:
 rem   - HKLM\SOFTWARE\Classes\CLSID\{...}\InprocServer32
@@ -14,13 +14,14 @@ rem Decoder and encoder are independent components (different CLSIDs and
 rem categories); install either or both.
 setlocal
 set "D=%~dp0"
+if not "%~1"=="" set "D=%~f1\"
 set "REG64=%SystemRoot%\System32\regsvr32.exe"
 set "REG32=%SystemRoot%\SysWOW64\regsvr32.exe"
 
-call :register "%D%mft_h264_decoder_arm64.dll" "%REG64%"
-call :register "%D%mft_h264_decoder_x86.dll"   "%REG32%"
-call :register "%D%mft_h264_encoder_arm64.dll" "%REG64%"
-call :register "%D%mft_h264_encoder_x86.dll"   "%REG32%"
+for %%T in (h264_decoder h264_encoder hevc_encoder) do (
+  call :register "%D%mft_%%T_arm64.dll" "%REG64%" || exit /b 1
+  call :register "%D%mft_%%T_x86.dll" "%REG32%" || exit /b 1
+)
 
 echo.
 echo [mft] verify with:

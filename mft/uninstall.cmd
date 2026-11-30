@@ -1,17 +1,18 @@
 @echo off
-rem uninstall.cmd - remove the DroidVM virtio-media H.264 MFT(s).
+rem Remove the DroidVM video transforms from the supplied package directory.
 rem Run from an elevated command prompt.  Each /u removes the COM keys, the
 rem MediaFoundation\Transforms entry and the Categories link from the native
 rem and WOW6432Node views (the x86 DLL's /u is a harmless second pass).
 setlocal
 set "D=%~dp0"
+if not "%~1"=="" set "D=%~f1\"
 set "REG64=%SystemRoot%\System32\regsvr32.exe"
 set "REG32=%SystemRoot%\SysWOW64\regsvr32.exe"
 
-call :unregister "%D%mft_h264_decoder_x86.dll"   "%REG32%"
-call :unregister "%D%mft_h264_encoder_x86.dll"   "%REG32%"
-call :unregister "%D%mft_h264_decoder_arm64.dll" "%REG64%"
-call :unregister "%D%mft_h264_encoder_arm64.dll" "%REG64%"
+for %%T in (h264_decoder h264_encoder hevc_encoder) do (
+  call :unregister "%D%mft_%%T_x86.dll" "%REG32%" || exit /b 1
+  call :unregister "%D%mft_%%T_arm64.dll" "%REG64%" || exit /b 1
+)
 echo [mft] unregistered (Microsoft's inbox decoders remain available)
 exit /b %ERRORLEVEL%
 
