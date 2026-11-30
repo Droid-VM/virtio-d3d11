@@ -113,7 +113,9 @@ extern "C" {
 /* Biggest VPS+SPS+PPS this writer can emit (Annex-B, 4-byte start codes each).
  * Real ones are ~120 bytes together; the bound only keeps a caller's buffer
  * large enough for the pathological case (tiles + PCM + scaling lists). */
-#define HEVC_PARAMS_MAX_BYTES 1024u
+/* VPS + SPS + PPS with start codes.  A PPS that carries all twenty scaling
+ * lists is about 0.3-2 KiB (1000 coefficients, up to 17 bits each). */
+#define HEVC_PARAMS_MAX_BYTES 4096u
 
 /* Field set the writer consumes.  Units are the ones the SPS/PPS syntax wants,
  * i.e. "minus1"/"minus4" values stay as they are (they are stored that way in
@@ -203,6 +205,19 @@ typedef struct {
     unsigned visible_height;
     /* general_level_idc; 0 = derive from the coded size. */
     unsigned level_idc;
+
+    /* The scaling lists in effect for this picture (DXVA_Qmatrix_HEVC), each in
+     * the order the bitstream codes it (up-right diagonal scan): six 4x4, six
+     * 8x8, six 16x16 and two 32x32 (intra, inter) lists, plus the DC value of
+     * every 16x16 and 32x32 list.  have_scaling_lists = 0: none submitted, the
+     * SPS then says "default lists" as before. */
+    unsigned have_scaling_lists;
+    uint8_t scaling_4x4[6][16];
+    uint8_t scaling_8x8[6][64];
+    uint8_t scaling_16x16[6][64];
+    uint8_t scaling_32x32[2][64];
+    uint8_t scaling_dc_16x16[6];
+    uint8_t scaling_dc_32x32[2];
 } HevcParamSetFields;
 
 /* ------------------------------------------------------------------------- */
@@ -376,6 +391,51 @@ static void hevc_write_default_scaling_list_data(HevcBitWriter *w) {
         for (matrix_id = 0; matrix_id < matrices; matrix_id++) {
             hevc_bw_put(w, 0, 1);  /* scaling_list_pred_mode_flag */
             hevc_bw_ue(w, 0);      /* scaling_list_pred_matrix_id_delta */
+        }
+    }
+}
+
+/* scaling_list_data() (7.3.4) with every list coded explicitly: the picture's
+ * own lists from DXVA_Qmatrix_HEVC.  scaling_list_pred_mode_flag = 1, then the DC
+ * value (16x16 and 32x32 only) and each coefficient as a signed difference from
+ * the one before, modulo 256, starting from 8 or from the DC value.  A zero is
+ * not a valid scaling factor; it repeats the previous value.
+ *
+ * Until 2026-11-27 only hevc_write_default_scaling_list_data() existed, so a
+ * stream with its own lists (sps/pps_scaling_list_data_present_flag) was decoded
+ * with the default ones: wrong detail in every block, carried into later
+ * pictures by prediction. */
+static void hevc_write_scaling_list_data(HevcBitWriter *w, const HevcParamSetFields *f) {
+    unsigned size_id, matrix_id, i;
+
+    for (size_id = 0; size_id < 4u; size_id++) {
+        unsigned matrices = size_id == 3u ? 2u : 6u;
+        unsigned coef_num = size_id == 0u ? 16u : 64u;
+        for (matrix_id = 0; matrix_id < matrices; matrix_id++) {
+            const uint8_t *list = size_id == 0u ? f->scaling_4x4[matrix_id]
+                                : size_id == 1u ? f->scaling_8x8[matrix_id]
+                                : size_id == 2u ? f->scaling_16x16[matrix_id]
+                                                : f->scaling_32x32[matrix_id];
+            int next = 8;
+            hevc_bw_put(w, 1, 1); /* scaling_list_pred_mode_flag */
+            if (size_id > 1u) {
+                int dc = size_id == 2u ? f->scaling_dc_16x16[matrix_id]
+                                       : f->scaling_dc_32x32[matrix_id];
+                if (dc == 0)
+                    dc = 16;
+                hevc_bw_se(w, dc - 8); /* scaling_list_dc_coef_minus8 */
+                next = dc;
+            }
+            for (i = 0; i < coef_num; i++) {
+                int value = list[i] ? (int)list[i] : next;
+                int delta = value - next;
+                if (delta > 127)
+                    delta -= 256;
+                else if (delta < -128)
+                    delta += 256;
+                hevc_bw_se(w, delta); /* scaling_list_delta_coef */
+                next = value;
+            }
         }
     }
 }
@@ -556,7 +616,7 @@ static unsigned hevc_write_sps(const HevcParamSetFields *f, uint8_t *out,
 
 static unsigned hevc_write_pps(const HevcParamSetFields *f, uint8_t *out,
                                unsigned cap) {
-    uint8_t rbsp[256];
+    uint8_t rbsp[2816]; /* room for explicit scaling lists */
     HevcBitWriter w;
     unsigned i;
 
@@ -614,7 +674,14 @@ static unsigned hevc_write_pps(const HevcParamSetFields *f, uint8_t *out,
         hevc_bw_se(&w, f->pps_beta_offset_div2);
         hevc_bw_se(&w, f->pps_tc_offset_div2);
     }
-    hevc_bw_put(&w, 0, 1); /* pps_scaling_list_data_present_flag */
+    /* The picture's own lists, when the client submitted them: the PPS level
+     * overrides whatever the SPS says, so this is exact for every picture. */
+    if (f->scaling_list_enabled_flag && f->have_scaling_lists) {
+        hevc_bw_put(&w, 1, 1); /* pps_scaling_list_data_present_flag */
+        hevc_write_scaling_list_data(&w, f);
+    } else {
+        hevc_bw_put(&w, 0, 1); /* pps_scaling_list_data_present_flag */
+    }
     hevc_bw_put(&w, f->lists_modification_present_flag ? 1u : 0u, 1);
     hevc_bw_ue(&w, f->log2_parallel_merge_level_minus2);
     hevc_bw_put(&w, f->slice_segment_header_extension_present_flag ? 1u : 0u, 1);
@@ -960,6 +1027,29 @@ unsigned hevc_first_slice_nal_type(const uint8_t *au, unsigned size) {
             return type;
     }
     return 0xffffffffu;
+}
+
+/* Change the type of every NAL unit of type `from` in an access unit to `to`,
+ * in place; returns how many were changed.  Only the six type bits of the first
+ * header byte are touched (forbidden_zero_bit and nuh_layer_id stay), and the
+ * slice header syntax is the same for the types this is used with: CRA (21)
+ * and BLA_W_RADL (17) are both non-IDR IRAP slices. */
+static unsigned hevc_retype_nals(uint8_t *au, unsigned size, unsigned from,
+                                 unsigned to) {
+    unsigned pos = 0;
+    unsigned off;
+    unsigned end;
+    unsigned changed = 0;
+
+    if (!au)
+        return 0;
+    while (hevc_next_nal(au, size, &pos, &off, &end)) {
+        if (hevc_nal_type_of(au + off) == from) {
+            au[off] = (uint8_t)((au[off] & 0x81u) | ((to & 0x3fu) << 1));
+            changed++;
+        }
+    }
+    return changed;
 }
 
 /* The parameter sets of an access unit, concatenated as Annex-B (4-byte start

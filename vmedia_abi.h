@@ -57,6 +57,20 @@
 #define VM_IOCTL_ENC_DRAIN           0x00222038u  /* ENCODER v1: drain delayed H.264 output */
 #define VM_IOCTL_ENC_FLUSH           0x0022203Cu  /* ENCODER v1: flush queued encoder input */
 #define VM_IOCTL_ENC_SET_BITRATE     0x00222040u  /* ENCODER v1: update target bitrate without reconfiguration */
+#define VM_IOCTL_PREPARE             0x00222044u  /* PREPARE: configure a decoder session before its first access unit */
+/* OWNED-CAPTURE (2026-11-27): the client's own memory as the decoder's picture
+ * buffers.  PREPARE with VM_SEND_FLAG_OWNED_CAPTURE sets only the bitstream
+ * queue up; after the first access unit WAIT_FORMAT answers the layout the host
+ * decodes into, ATTACH_CAPTURE hands over the buffers (the driver locks their
+ * pages and queues them), and from then on MAP_FRAME answers which of them a
+ * picture is in (VM_FRAME_MAP.Flags has VM_FRAME_MAP_FLAG_OWNED, UserVa is the
+ * address that was attached) and RELEASE_FRAME gives one back to the decoder.
+ * The memory must stay valid until the session is closed or flushed. */
+#define VM_IOCTL_WAIT_FORMAT         0x00222048u
+#define VM_IOCTL_ATTACH_CAPTURE      0x0022204Cu
+#define VM_SEND_FLAG_OWNED_CAPTURE   0x00000002u  /* VM_SEND_IN_EX.Flags of a PREPARE */
+#define VM_FRAME_MAP_FLAG_OWNED      0x00000002u  /* VM_FRAME_MAP.Flags */
+#define VM_ATTACH_MAX_BUFFERS        32u
 
 /* Device interface class advertised with WdfDeviceCreateDeviceInterface. */
 #define VMEDIA_INTERFACE_GUID \
@@ -359,6 +373,37 @@ typedef struct _VM_FRAME_MAP {
     uint32_t       MappedLength; /* readable bytes at UserVa (page-rounded) */
     uint32_t       Flags;      /* 0; bit 0 reserved for a cached mapping */
 } VM_FRAME_MAP;
+
+/* OWNED-CAPTURE: output of VM_IOCTL_WAIT_FORMAT (input: a VM_MAP_FRAME_IN).  One
+ * plane holds the picture: Height rows of Stride bytes of luma, then the
+ * interleaved chroma rows. */
+typedef struct _VM_FORMAT_OUT {
+    uint32_t       Width;       /* coded width of the picture buffer */
+    uint32_t       Height;      /* coded height: rows of luma before the chroma */
+    uint32_t       Stride;      /* bytes per row */
+    uint32_t       SizeImage;   /* bytes the decoder needs in each buffer */
+    uint32_t       FourCC;      /* 'NV12' or 'P010' */
+    uint32_t       MinBuffers;  /* fewest buffers the decoder runs with */
+    uint32_t       DecodeOrder; /* 1 = a picture per access unit, in decode order */
+    uint32_t       Reserved0;
+} VM_FORMAT_OUT;
+
+/* OWNED-CAPTURE: input of VM_IOCTL_ATTACH_CAPTURE, followed by Count 64-bit
+ * addresses (page-aligned, Length bytes each, in the calling process). */
+typedef struct _VM_ATTACH_IN {
+    uint32_t       SessionToken;
+    uint32_t       Count;
+    uint32_t       Length;      /* >= SizeImage rounded up to a page, a page multiple */
+    uint32_t       Reserved0;
+} VM_ATTACH_IN;
+
+typedef struct _VM_ATTACH_OUT {
+    uint32_t       Count;       /* buffers queued on the decoder */
+    uint32_t       Runs;        /* contiguous page runs of all buffers together */
+    uint32_t       MaxRuns;     /* most runs one buffer has */
+    uint32_t       Timing;      /* tenths of a ms: locking the pages (low 16 bits), the
+                                 * host's commands (high 16 bits) */
+} VM_ATTACH_OUT;
 
 typedef struct _VM_RELEASE_FRAME_IN {
     uint32_t       SessionId;  /* virtio-media host session id (informational) */

@@ -49,10 +49,17 @@
  *   - VUI is not emitted (vui_parameters_present_flag = 0): no aspect ratio /
  *     timing / colour description. The host decoder does not need them to
  *     decode; it gets the timing from the virtio-media frames.
- *   - Scaling matrices are not emitted (seq_scaling_matrix_present_flag = 0,
- *     pic_scaling_matrix_present_flag = 0). x264/ffmpeg default streams do not
- *     use them; a stream that does would need the DXVA_Qmatrix_H264 buffer,
- *     which this UMD logs but does not yet forward.
+ *   - Scaling matrices come from the DXVA_Qmatrix_H264 buffer the client submits
+ *     with every picture: it holds the lists that are in effect for the picture,
+ *     whatever SPS/PPS fall-back rule produced them, in the order the bitstream
+ *     codes them (zig-zag).  When any entry differs from the flat value 16 the
+ *     PPS written here carries all of them explicitly
+ *     (pic_scaling_matrix_present_flag = 1, every list present), which needs no
+ *     SPS matrix and no fall-back rule.  Flat lists write nothing, as before.
+ *     Until 2026-11-27 the buffer was dropped, so a stream with custom matrices
+ *     (x264 --cqm jvt, most broadcast and disc encodes) was decoded with flat
+ *     ones: the picture is recognisable but every block's detail is scaled
+ *     wrongly, and the error feeds into the following pictures.
  *
  * Everything here is plain C99 (stdint only) so the same code can be compiled
  * into the UMD (ARM64 PE) and into a Linux test harness that compares the
@@ -73,7 +80,9 @@ extern "C" {
 
 /* Biggest SPS+PPS this writer can emit (Annex-B, both 4-byte start codes).
  * Real ones are < 40 bytes each; this is only a sanity bound for callers. */
-#define H264_PARAMS_MAX_BYTES 512u
+/* SPS + PPS with start codes.  A PPS with all eight scaling lists is at most
+ * about 500 bytes (224 values, up to 17 bits each) before emulation prevention. */
+#define H264_PARAMS_MAX_BYTES 1536u
 
 typedef struct {
     unsigned frame_width_mbs;  /* wFrameWidthInMbsMinus1 + 1 */
@@ -118,6 +127,13 @@ typedef struct {
      * encodes the SPS dimensions as they are (coded size). */
     unsigned visible_width;
     unsigned visible_height;
+
+    /* The scaling lists in effect for this picture (DXVA_Qmatrix_H264), in coded
+     * (zig-zag) order: six 4x4 lists (Intra Y/Cb/Cr, Inter Y/Cb/Cr) and the two
+     * 8x8 luma lists (Intra, Inter).  have_scaling_lists = 0: none submitted. */
+    unsigned have_scaling_lists;
+    uint8_t scaling_4x4[6][16];
+    uint8_t scaling_8x8[2][64];
 } H264ParamSetFields;
 
 /* Writes "00 00 00 01 67 <SPS> 00 00 00 01 68 <PPS>" into out. Returns the
@@ -369,11 +385,51 @@ static unsigned h264_write_sps(const H264ParamSetFields *f, uint8_t *out,
 /* PPS                                                                       */
 /* ------------------------------------------------------------------------- */
 
+/* Does the picture use anything but the flat lists (every entry 16)?  Only the
+ * lists the PPS can carry count: the 8x8 ones exist only with the 8x8 transform. */
+static int h264_scaling_lists_custom(const H264ParamSetFields *f) {
+    unsigned i, j;
+    if (!f->have_scaling_lists)
+        return 0;
+    for (i = 0; i < 6u; i++)
+        for (j = 0; j < 16u; j++)
+            if (f->scaling_4x4[i][j] != 16u)
+                return 1;
+    if (f->transform_8x8_mode_flag)
+        for (i = 0; i < 2u; i++)
+            for (j = 0; j < 64u; j++)
+                if (f->scaling_8x8[i][j] != 16u)
+                    return 1;
+    return 0;
+}
+
+/* scaling_list() (7.3.2.1.1.1): each entry as a signed difference from the one
+ * before, starting from 8, modulo 256.  Every entry is written, so the reader's
+ * nextScale never becomes 0 and neither the "use the default list" signal nor
+ * the "repeat the last value" shortcut is involved.  A zero entry cannot be
+ * coded (and is not a valid scale); it repeats the previous value. */
+static void h264_write_scaling_list(H264BitWriter *w, const uint8_t *list,
+                                    unsigned size) {
+    int last = 8;
+    unsigned j;
+    for (j = 0; j < size; j++) {
+        int next = list[j] ? (int)list[j] : last;
+        int delta = next - last;
+        if (delta > 127)
+            delta -= 256;
+        else if (delta < -128)
+            delta += 256;
+        h264_bw_se(w, delta);
+        last = next;
+    }
+}
+
 static unsigned h264_write_pps(const H264ParamSetFields *f, unsigned pps_id,
                                uint8_t *out, unsigned cap) {
-    uint8_t rbsp[128];
+    uint8_t rbsp[640];
     H264BitWriter w;
     int with_extension;
+    int custom_lists = h264_scaling_lists_custom(f);
 
     if (pps_id > 255u)
         return 0;
@@ -405,10 +461,24 @@ static unsigned h264_write_pps(const H264ParamSetFields *f, unsigned pps_id,
      * profile decoder expects it; a stream that enables 8x8 transform anywhere
      * needs transform_8x8_mode_flag = 1. Emit it in both cases. */
     with_extension = h264_profile_has_extension(f->profile_idc) ||
-                     f->transform_8x8_mode_flag;
+                     f->transform_8x8_mode_flag || custom_lists;
     if (with_extension) {
         h264_bw_put(&w, f->transform_8x8_mode_flag, 1);
-        h264_bw_put(&w, 0, 1); /* pic_scaling_matrix_present_flag */
+        h264_bw_put(&w, custom_lists ? 1u : 0u, 1); /* pic_scaling_matrix_present_flag */
+        if (custom_lists) {
+            /* 4:2:0 / 4:2:2: six 4x4 lists, plus two 8x8 lists with the 8x8
+             * transform (chroma_format_idc 3 would have six; refused above). */
+            unsigned i;
+            for (i = 0; i < 6u; i++) {
+                h264_bw_put(&w, 1, 1); /* pic_scaling_list_present_flag[i] */
+                h264_write_scaling_list(&w, f->scaling_4x4[i], 16u);
+            }
+            if (f->transform_8x8_mode_flag)
+                for (i = 0; i < 2u; i++) {
+                    h264_bw_put(&w, 1, 1);
+                    h264_write_scaling_list(&w, f->scaling_8x8[i], 64u);
+                }
+        }
         h264_bw_se(&w, f->second_chroma_qp_index_offset);
     }
 

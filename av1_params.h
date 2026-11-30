@@ -78,8 +78,22 @@
 #define AV1_OBU_METADATA 5
 #define AV1_OBU_FRAME 6
 
-/* Restoration types (5.9.20). */
+/* Restoration types (5.9.20).  DXVA_PicParams_AV1::loop_filter.frame_restoration_type
+ * carries FrameRestorationType, the value AFTER the spec's Remap_Lr_Type table:
+ *   0 RESTORE_NONE, 1 RESTORE_WIENER, 2 RESTORE_SGRPROJ, 3 RESTORE_SWITCHABLE.
+ * The bitstream codes lr_type, the value BEFORE that table (0 NONE, 1 SWITCHABLE,
+ * 2 WIENER, 3 SGRPROJ), so the header writer has to map back.  Writing the DXVA
+ * value as it is turned every Wiener frame into a "switchable" one: the decoder
+ * then reads a restoration type per unit that the tile data does not contain, the
+ * entropy decoder runs out of step, and the picture is garbage or is refused
+ * (seen 2026-11-27 with an SVT-AV1 clip: the 5th picture never came back from
+ * the host, and dav1d refuses the same unit). */
 #define AV1_RESTORE_NONE 0
+static inline unsigned av1_lr_type_from_restoration_type(unsigned type) {
+    static const unsigned char lr_type[4] = { 0u /* NONE */, 2u /* WIENER */,
+                                              3u /* SGRPROJ */, 1u /* SWITCHABLE */ };
+    return lr_type[type & 3u];
+}
 
 /* Interpolation filters (5.9.11). */
 /* AV1/GStreamer/DXVA interpolation-filter enum (5.9.14 InterpFilter):
@@ -110,9 +124,19 @@
 /* Fixed-point precisions the global-motion syntax is relative to (5.9.24; the
  * reference decoder calls them WARPEDMODEL_PREC_BITS / GM_ALPHA_PREC_BITS /
  * GM_TRANS_PREC_BITS).  Each gm parameter is coded as a signed subexp DELTA from
- * the SAME parameter of the primary reference frame, in these precisions. */
-#define AV1_WARPEDMODEL_PREC_BITS 12
-#define AV1_GM_ALPHA_PREC_BITS 12
+ * the SAME parameter of the primary reference frame, in these precisions.
+ *
+ * The values are the spec's (section 3, "Symbols and abbreviated terms"):
+ * WARPEDMODEL_PREC_BITS 16, GM_ALPHA_PREC_BITS 15, GM_TRANS_PREC_BITS 6.
+ * DXVA_PicParams_AV1::frame_refs[].wmmat carries gm_params in the warped-model
+ * precision, i.e. 1.0 is 1 << 16.  These two used to be 12 and 12: the writer
+ * then neither dropped the low bit of an alpha (precDiff 16 - 15 = 1) nor
+ * subtracted the right 1.0 (1 << 15), so the first picture with a non-identity
+ * model got a header no decoder accepts (seen 2026-11-27 with a libaom clip:
+ * dav1d "Error parsing frame header", the host returned no picture, the browser
+ * aborted playback). */
+#define AV1_WARPEDMODEL_PREC_BITS 16
+#define AV1_GM_ALPHA_PREC_BITS 15
 #define AV1_GM_TRANS_PREC_BITS 6
 
 /* Segmentation feature ids (5.9.18). */
@@ -391,12 +415,25 @@ static inline void av1_bw_put_ns(Av1BitWriter *bw, uint32_t n, uint32_t value) {
     }
 }
 
-/* increment(min, max): write "1" while the value has not been reached. */
+/* increment(min, max): a "1" for every step from min up to the value, then ONE
+ * "0" that ends the code -- unless the value is max, which needs no terminator
+ * (the reader stops counting there by itself).
+ *
+ * This used to write max - min bits every time, padding with zeros after the
+ * terminator.  With one step (tx_mode: min 1, max 2) the two are the same bit,
+ * which is why that caller always worked; subexp() (global motion) has up to ten
+ * steps, so every parameter whose length class was below nine got extra zero
+ * bits and the rest of the frame header was read out of position (2026-11-27,
+ * libaom clip with one rot-zoom model: dav1d "Error parsing frame header"). */
 static inline void av1_bw_put_increment(Av1BitWriter *bw, unsigned min,
                                         unsigned max, unsigned value) {
     unsigned v;
-    for (v = min; v < max; v++)
-        av1_bw_put(bw, (v < value) ? 1u : 0u, 1);
+    if (value > max)
+        value = max;
+    for (v = min; v < value; v++)
+        av1_bw_put(bw, 1u, 1);
+    if (value < max)
+        av1_bw_put(bw, 0u, 1);
 }
 
 /* subexp(max): the exponential-Golomb-like coding used for gm_params. */
@@ -1290,7 +1327,7 @@ static inline unsigned av1_frame_header_payload(const Av1SeqParams *seq,
     if (!all_lossless && !f->allow_intrabc && seq->enable_restoration) {
         unsigned uses_lr = 0, uses_chroma_lr = 0;
         for (i = 0; i < 3; i++) {
-            av1_bw_put(&bw, f->frame_restoration_type[i] & 3u, 2);
+            av1_bw_put(&bw, av1_lr_type_from_restoration_type(f->frame_restoration_type[i]), 2);
             if (f->frame_restoration_type[i] != AV1_RESTORE_NONE) {
                 uses_lr = 1;
                 if (i > 0)
@@ -1379,7 +1416,7 @@ static inline unsigned av1_frame_header_payload(const Av1SeqParams *seq,
             for (j = 0; j < 6; j++) {
                 wm[j] = f->wm_params[i][j];
                 /* Identity default (5.9.24): the two diagonal scale entries are
-                 * 1.0 in precision-12 fixed point, everything else is 0. */
+                 * 1.0 in the warped-model precision, everything else is 0. */
                 prev[j] = base ? base[i * 6 + j]
                                : (((j % 3u) == 2u)
                                       ? (1 << AV1_WARPEDMODEL_PREC_BITS)

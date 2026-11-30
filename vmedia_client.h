@@ -59,6 +59,30 @@ VM_CLIENT_API int VM_CALL vm_send(VM_SESSION *session,
                                   uint32_t width, uint32_t height,
                                   uint32_t flags, VM_SEND_OUT *out);
 
+/* PREPARE (2026-11-27): set the decoder session up for a coded size before the
+ * first access unit exists -- formats, buffers, events and the stream start that
+ * makes the host create its codec.  The first vm_send() used to do all of that
+ * (86-122 ms measured), inside the client's first decode call.  Returns 1 when
+ * the session is configured, 0 otherwise; an older driver does not know the
+ * code (vm_last_error() == ERROR_INVALID_FUNCTION) and the first vm_send()
+ * configures as before, so a failure here never has to be handled. */
+VM_CLIENT_API int VM_CALL vm_prepare(VM_SESSION *session,
+                                     uint32_t width, uint32_t height);
+
+/* OWNED-CAPTURE (2026-11-27): the same, for a session whose picture buffers are
+ * the caller's own memory (see VM_IOCTL_WAIT_FORMAT in vmedia_abi.h).  Only the
+ * bitstream queue is set up; after the first vm_send(), vm_wait_format() answers
+ * the layout and vm_attach_capture() hands the buffers over.  0 with
+ * ERROR_INVALID_FUNCTION / ERROR_INVALID_PARAMETER from a driver that does not
+ * know the flag: prepare the ordinary way instead. */
+VM_CLIENT_API int VM_CALL vm_prepare_owned(VM_SESSION *session,
+                                           uint32_t width, uint32_t height);
+VM_CLIENT_API int VM_CALL vm_wait_format(VM_SESSION *session, VM_FORMAT_OUT *out,
+                                         uint32_t timeout_ms);
+VM_CLIENT_API int VM_CALL vm_attach_capture(VM_SESSION *session,
+                                            const uint64_t *addresses, uint32_t count,
+                                            uint32_t length, VM_ATTACH_OUT *out);
+
 /* Block for one decoded NV12 frame and copy it into `nv12` (capacity bytes,
  * tight frame = stride * height * 3 / 2).  Fills `info` with width/height/
  * stride/size.  timeout_ms = 0 polls once.  Returns 1 on success. */

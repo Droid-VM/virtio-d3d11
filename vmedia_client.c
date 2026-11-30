@@ -128,6 +128,106 @@ VM_SESSION * VM_CALL vm_open(uint32_t kind, VM_OPEN_OUT *out)
     return vm_open_codec(kind, VM_OPEN_CODEC_H264, out);
 }
 
+static int prepare_with(VM_SESSION *session, uint32_t width, uint32_t height, uint32_t flags);
+
+int VM_CALL vm_prepare(VM_SESSION *session, uint32_t width, uint32_t height)
+{
+    return prepare_with(session, width, height, 0);
+}
+
+int VM_CALL vm_prepare_owned(VM_SESSION *session, uint32_t width, uint32_t height)
+{
+    return prepare_with(session, width, height, VM_SEND_FLAG_OWNED_CAPTURE);
+}
+
+int VM_CALL vm_wait_format(VM_SESSION *session, VM_FORMAT_OUT *out, uint32_t timeout_ms)
+{
+    VM_MAP_FRAME_IN in;
+    DWORD returned = 0;
+
+    if (session == NULL || out == NULL) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    in.TimeoutMs = timeout_ms;
+    in.Flags = 0;
+    in.SessionToken = session->token;
+    in.Reserved0 = 0;
+    if (!DeviceIoControl(session->handle, VM_IOCTL_WAIT_FORMAT, &in, (DWORD)sizeof(in),
+                         out, (DWORD)sizeof(*out), &returned, NULL)) {
+        set_error(GetLastError());
+        return 0;
+    }
+    if (returned < sizeof(*out) || out->Width == 0 || out->Height == 0 ||
+        out->Stride == 0 || out->SizeImage == 0) {
+        set_error(ERROR_INVALID_DATA);
+        return 0;
+    }
+    set_error(0);
+    return 1;
+}
+
+int VM_CALL vm_attach_capture(VM_SESSION *session, const uint64_t *addresses,
+                              uint32_t count, uint32_t length, VM_ATTACH_OUT *out)
+{
+    struct {
+        VM_ATTACH_IN header;
+        uint64_t addresses[VM_ATTACH_MAX_BUFFERS];
+    } in;
+    VM_ATTACH_OUT local;
+    DWORD returned = 0;
+
+    if (session == NULL || addresses == NULL || count == 0 || count > VM_ATTACH_MAX_BUFFERS) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (out == NULL)
+        out = &local;
+    memset(&in, 0, sizeof(in));
+    memset(out, 0, sizeof(*out));
+    in.header.SessionToken = session->token;
+    in.header.Count = count;
+    in.header.Length = length;
+    memcpy(in.addresses, addresses, (size_t)count * sizeof(uint64_t));
+    if (!DeviceIoControl(session->handle, VM_IOCTL_ATTACH_CAPTURE, &in,
+                         (DWORD)(sizeof(in.header) + (size_t)count * sizeof(uint64_t)),
+                         out, (DWORD)sizeof(*out), &returned, NULL)) {
+        set_error(GetLastError());
+        return 0;
+    }
+    if (returned < sizeof(*out) || out->Count != count) {
+        set_error(ERROR_INVALID_DATA);
+        return 0;
+    }
+    set_error(0);
+    return 1;
+}
+
+static int prepare_with(VM_SESSION *session, uint32_t width, uint32_t height, uint32_t flags)
+{
+    VM_SEND_IN_EX in;
+    DWORD returned = 0;
+
+    if (session == NULL || !session->send_ex) {
+        /* The legacy header has no token; such a driver has no PREPARE either. */
+        set_error(ERROR_INVALID_FUNCTION);
+        return 0;
+    }
+    memset(&in, 0, sizeof(in));
+    in.Width = width;
+    in.Height = height;
+    in.Size = 0;
+    in.Flags = flags;
+    in.SessionToken = session->token;
+    if (!DeviceIoControl(session->handle, VM_IOCTL_PREPARE, &in, (DWORD)sizeof(in),
+                         NULL, 0, &returned, NULL)) {
+        set_error(GetLastError());
+        return 0;
+    }
+    return 1;
+}
+
 int VM_CALL vm_send(VM_SESSION *session,
                     const void *data, uint32_t size,
                     uint32_t width, uint32_t height,

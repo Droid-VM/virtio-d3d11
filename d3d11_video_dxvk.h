@@ -237,6 +237,53 @@ HRESULT virtio_wddm_dxvk_video_upload_frame(VIRTIO_WDDM_VideoUploadPool *pool, v
                                             UINT width, UINT height, UINT stride,
                                             UINT fourcc);
 
+/* OWNED-CAPTURE (2026-11-27): staging textures whose memory the video decoder
+ * writes its pictures into.
+ *
+ * A D3D11_USAGE_STAGING texture in DXVK is no image at all: it is one buffer in
+ * host-visible memory, and CopySubresourceRegion out of it is a buffer-to-image
+ * copy on the GPU.  That memory is ordinary guest RAM (the guest GPU driver
+ * backs every buffer with guest pages the host GPU imports), so it can be handed
+ * to the media driver as the decoder's picture buffer: the host decodes into it
+ * and the GPU copies from it, and no CPU ever touches the pixels.
+ *
+ * The layout has to be the decoder's: one plane, `height` rows of `width` bytes
+ * of luma and then the interleaved chroma -- which is exactly how DXVK packs an
+ * NV12 staging texture of width x height (`width` = the decoder's bytes per
+ * row, `height` = its coded height).  create() checks what it cannot assume:
+ * that a row is `width` bytes, that the memory starts on a 64 KiB boundary
+ * (DXVK's page allocator, which also means the allocation is whole 64 KiB pages
+ * and the decoder's page-rounded `sizeimage` cannot reach past it), and that
+ * `sizeimage` fits.  A texture is mapped once, here, and never again: a later
+ * Map could move it to other memory.
+ *
+ * A buffer may go back to the decoder only when the GPU has finished copying
+ * out of it; idle() says so (without waiting, or after waiting). */
+#define VIRTIO_WDDM_OWNED_MAX 32u
+typedef struct VIRTIO_WDDM_VideoOwnedRing {
+    void *textures[VIRTIO_WDDM_OWNED_MAX];              /* ID3D11Texture2D *, NV12 staging */
+    unsigned long long addresses[VIRTIO_WDDM_OWNED_MAX]; /* where each texture's bytes are */
+    UINT count;
+    UINT width;   /* bytes per row */
+    UINT height;  /* rows of luma */
+    UINT length;  /* bytes of each buffer the decoder may write (page-rounded) */
+} VIRTIO_WDDM_VideoOwnedRing;
+
+HRESULT virtio_wddm_dxvk_video_owned_create(void *d3d11_device, void *d3d11_context,
+                                            UINT width, UINT height, UINT sizeimage,
+                                            UINT count, VIRTIO_WDDM_VideoOwnedRing *ring);
+void virtio_wddm_dxvk_video_owned_destroy(VIRTIO_WDDM_VideoOwnedRing *ring);
+/* Queue the GPU copy of the top-left width x height of buffer `index` into the
+ * decoder output texture's subresource. */
+HRESULT virtio_wddm_dxvk_video_owned_copy(const VIRTIO_WDDM_VideoOwnedRing *ring,
+                                          void *d3d11_context, UINT index, void *resource,
+                                          UINT subresource, UINT width, UINT height);
+/* S_OK: the GPU is not using buffer `index` (any more).  S_FALSE: a copy out of
+ * it is still pending and `wait_ms` was not enough (0 = only ask; pending
+ * commands are flushed either way). */
+HRESULT virtio_wddm_dxvk_video_owned_idle(const VIRTIO_WDDM_VideoOwnedRing *ring,
+                                          void *d3d11_context, UINT index, UINT wait_ms);
+
 /* P-BATCH P010: whether the internal DXVK device can create a 2D texture of
  * `format` (a DXGI_FORMAT). The DDI uses it to decide whether advertising P010
  * as a decode output surface is honest: DXVK maps DXGI_FORMAT_P010 to

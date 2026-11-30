@@ -878,6 +878,139 @@ extern "C" HRESULT virtio_wddm_dxvk_video_upload_frame(VIRTIO_WDDM_VideoUploadPo
     return S_OK;
 }
 
+/* OWNED-CAPTURE: see the header.  Nothing here knows about the media driver;
+ * it only makes textures the decoder can write and says where their bytes are. */
+extern "C" void virtio_wddm_dxvk_video_owned_destroy(VIRTIO_WDDM_VideoOwnedRing *ring) {
+    if (!ring)
+        return;
+    for (UINT i = 0; i < VIRTIO_WDDM_OWNED_MAX; ++i) {
+        if (ring->textures[i])
+            static_cast<ID3D11Texture2D *>(ring->textures[i])->Release();
+        ring->textures[i] = nullptr;
+        ring->addresses[i] = 0;
+    }
+    ring->count = ring->width = ring->height = ring->length = 0;
+}
+
+extern "C" HRESULT virtio_wddm_dxvk_video_owned_create(void *d3d11_device, void *d3d11_context,
+                                                       UINT width, UINT height, UINT sizeimage,
+                                                       UINT count, VIRTIO_WDDM_VideoOwnedRing *ring) {
+    if (!d3d11_device || !d3d11_context || !ring || count == 0 || count > VIRTIO_WDDM_OWNED_MAX ||
+        width == 0 || height == 0 || (width & 1u) || (height & 1u) || sizeimage == 0)
+        return E_INVALIDARG;
+    virtio_wddm_dxvk_video_owned_destroy(ring);
+
+    const UINT64 packed = UINT64(width) * height * 3u / 2u;
+    const UINT64 length = (UINT64(sizeimage) + 4095u) & ~UINT64(4095u);
+    /* What the texture owns for certain: its bytes, rounded up to DXVK's 64 KiB
+     * pages (checked below through the start address). */
+    const UINT64 owned = (packed + 65535u) & ~UINT64(65535u);
+    if (length > owned || length > 0x7FFFFFFFu) {
+        VTRACE("dx11um owned: a %ux%u texture owns %llu bytes, the decoder wants %llu -> not usable",
+               width, height, (unsigned long long)owned, (unsigned long long)length);
+        return E_NOTIMPL;
+    }
+
+    auto *device = static_cast<ID3D11Device *>(d3d11_device);
+    auto *context = static_cast<ID3D11DeviceContext *>(d3d11_context);
+    D3D11_TEXTURE2D_DESC desc = {};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_NV12;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    for (UINT i = 0; i < count; ++i) {
+        ID3D11Texture2D *texture = nullptr;
+        HRESULT hr = device->CreateTexture2D(&desc, nullptr, &texture);
+        if (FAILED(hr)) {
+            virtio_wddm_dxvk_video_owned_destroy(ring);
+            return hr;
+        }
+        ring->textures[i] = texture;
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        hr = context->Map(texture, 0, D3D11_MAP_WRITE, 0, &mapped);
+        if (FAILED(hr)) {
+            virtio_wddm_dxvk_video_owned_destroy(ring);
+            return hr;
+        }
+        const auto address = reinterpret_cast<uintptr_t>(mapped.pData);
+        const UINT pitch = mapped.RowPitch;
+        context->Unmap(texture, 0);
+        if (pitch != width || address == 0 || (address & 65535u) != 0) {
+            VTRACE("dx11um owned: texture %u of %ux%u is at %p with a row of %u bytes -> not usable "
+                   "(wants a row of %u and a 64 KiB boundary)", i, width, height,
+                   reinterpret_cast<void *>(address), pitch, width);
+            virtio_wddm_dxvk_video_owned_destroy(ring);
+            return E_NOTIMPL;
+        }
+        ring->addresses[i] = address;
+    }
+    ring->count = count;
+    ring->width = width;
+    ring->height = height;
+    ring->length = UINT(length);
+    return S_OK;
+}
+
+extern "C" HRESULT virtio_wddm_dxvk_video_owned_copy(const VIRTIO_WDDM_VideoOwnedRing *ring,
+                                                     void *d3d11_context, UINT index,
+                                                     void *resource, UINT subresource,
+                                                     UINT width, UINT height) {
+    if (!ring || !d3d11_context || !resource || index >= ring->count || !ring->textures[index])
+        return E_INVALIDARG;
+    ID3D11Resource *dst = as_resource(resource);
+    D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+    dst->GetType(&dimension);
+    if (dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+        return E_INVALIDARG;
+    D3D11_TEXTURE2D_DESC desc = {};
+    static_cast<ID3D11Texture2D *>(dst)->GetDesc(&desc);
+    if (desc.Format != DXGI_FORMAT_NV12 || subresource >= desc.MipLevels * desc.ArraySize)
+        return E_INVALIDARG;
+    /* The picture's rows that both textures have; 4:2:0 wants even sizes. */
+    width = (width < ring->width ? width : ring->width);
+    height = (height < ring->height ? height : ring->height);
+    width = (width < desc.Width ? width : desc.Width) & ~1u;
+    height = (height < desc.Height ? height : desc.Height) & ~1u;
+    if (width == 0 || height == 0)
+        return E_INVALIDARG;
+    const D3D11_BOX box = { 0, 0, 0, width, height, 1 };
+    static_cast<ID3D11DeviceContext *>(d3d11_context)->CopySubresourceRegion(
+        dst, subresource, 0, 0, 0, static_cast<ID3D11Texture2D *>(ring->textures[index]), 0, &box);
+    return S_OK;
+}
+
+extern "C" HRESULT virtio_wddm_dxvk_video_owned_idle(const VIRTIO_WDDM_VideoOwnedRing *ring,
+                                                     void *d3d11_context, UINT index,
+                                                     UINT wait_ms) {
+    if (!ring || !d3d11_context || index >= ring->count || !ring->textures[index])
+        return E_INVALIDARG;
+    auto *context = static_cast<ID3D11DeviceContext *>(d3d11_context);
+    auto *texture = static_cast<ID3D11Texture2D *>(ring->textures[index]);
+    /* A write map that must not wait is DXVK's own question "is the GPU still
+     * using this buffer?": it answers without moving the texture to other
+     * memory (a waiting write map would, to spare the wait) and flushes the
+     * commands that use it.  A granted map changes nothing: same memory. */
+    const DWORD start = GetTickCount();
+    for (UINT spin = 0;; ++spin) {
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        HRESULT hr = context->Map(texture, 0, D3D11_MAP_WRITE, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+        if (SUCCEEDED(hr)) {
+            const auto address = reinterpret_cast<uintptr_t>(mapped.pData);
+            context->Unmap(texture, 0);
+            return address == ring->addresses[index] ? S_OK : E_UNEXPECTED;
+        }
+        if (hr != DXGI_ERROR_WAS_STILL_DRAWING)
+            return hr;
+        if (wait_ms == 0 || GetTickCount() - start >= wait_ms)
+            return S_FALSE;
+        if (spin == 0)
+            context->Flush();
+        Sleep(spin < 16 ? 0 : 1);
+    }
+}
+
 /* P2-2J diag v3: read one subresource back and report plane means. Read-only:
  * a staging copy plus a Map, no state the app can observe. This is the only way
  * to answer two questions on the guest (no debugger there):

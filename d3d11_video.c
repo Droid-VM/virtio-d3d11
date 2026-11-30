@@ -417,7 +417,47 @@ typedef struct VIRTIO_WDDM_VideoDecoder {
     UINT synth_size;
     UINT synth_logs; /* first few synthesis lines are INFO, then VERBOSE */
     UINT64 pic_buffers; /* PICTURE_PARAMETERS buffers read (should be 1/frame) */
-    BOOL qmatrix_seen;  /* logged once: scaling matrices are not forwarded */
+    BOOL qmatrix_seen;  /* logged once */
+    /* H.264: the scaling lists in effect, from the client's
+     * INVERSE_QUANTIZATION_MATRIX buffer; they go into the synthesised PPS. */
+    DXVA_Qmatrix_H264 qmatrix;
+    BOOL qmatrix_valid;
+    /* PREPARE (2026-11-27): the background call that sets the host session up
+     * right after the decoder is created (decoder_prepare_start).  Everything
+     * that uses or replaces `session` joins it first (decoder_prepare_join). */
+    HANDLE prepare_thread;
+    HANDLE prepare_cancel;
+    volatile LONG prepare_result; /* 0 not run, 1 configured, 2 refused */
+    DWORD prepare_error;
+    double prepare_ms;            /* time inside vm_prepare() */
+    LONGLONG prepare_created_qpc; /* when the decoder was created */
+    /* OWNED-CAPTURE (2026-11-27): the decoder writes its pictures into staging
+     * textures of ours (decoder_owned_* below); nothing copies them on the CPU.
+     *   owned_wanted   - the host session was prepared for it (bitstream queue
+     *                    only); the textures are attached after the first unit;
+     *   owned_attached - the ring is locked and queued in the media driver;
+     *   owned_disabled - it failed once for this decoder: plain sessions only;
+     *   owned_pending  - bit i: buffer i's GPU copy is queued and the buffer
+     *                    goes back to the decoder once the GPU is done with it. */
+    BOOL owned_wanted;
+    BOOL owned_attached;
+    BOOL owned_disabled;
+    BOOL owned_checked;
+    VIRTIO_WDDM_VideoOwnedRing owned_ring;
+    UINT32 owned_pending;
+    VM_FORMAT_OUT owned_format;
+    UINT64 owned_frames;
+    UINT64 owned_waits;      /* times a picture had to wait for the GPU to free a buffer */
+    double owned_wait_ms;    /* ... and for how long, in all and at worst */
+    double owned_wait_worst_ms;
+    UINT owned_keep;         /* buffers that may be out with the GPU before a picture waits */
+    UINT64 owned_attaches;
+    double owned_attach_ms;
+    /* HEVC: the same for DXVA_Qmatrix_HEVC (clients submit it when the stream
+     * has scaling_list_enabled_flag = 1). */
+    DXVA_Qmatrix_HEVC hevc_qmatrix;
+    DXVA_Qmatrix_HEVC hevc_qmatrix_scratch; /* read target: kept off the stack (1000 B) */
+    BOOL hevc_qmatrix_valid;
 
     /* P2-2i: EndFrame is VOID; a dropped frame is remembered here and returned
      * by the next BeginFrame. Nothing is reported to pfnSetErrorCb, so the
@@ -620,6 +660,9 @@ typedef struct VIRTIO_WDDM_VideoDecoder {
     UINT hevc_param_logs;      /* first few parameter-set decisions are INFO */
     UINT64 hevc_frames;        /* pictures sent to the host decoder */
     UINT64 hevc_irap;         /* IRAP pictures seen (sequence starts) */
+    UINT64 hevc_restarts;     /* CRA pictures sent as BLA: the client restarted there */
+    UINT64 hevc_rasl_skipped; /* RASL pictures after such a CRA: not sent, no picture */
+    BOOL hevc_skip_rasl;      /* TRUE from such a CRA until the next IRAP picture */
     UINT64 hevc_synth_injections; /* frames whose VPS/SPS/PPS were synthesised */
     UINT64 hevc_inband_injections;/* frames whose parameter sets came from the AU */
     UINT64 hevc_synth_refusals;   /* frames synthesis declined (RPS in the SPS) */
@@ -1670,6 +1713,335 @@ static SIZE_T APIENTRY virtio_wddm_video_calc_private_video_decoder_size(
     return sizeof(VIRTIO_WDDM_VideoDecoder);
 }
 
+/* ------------------------------------------------------------------------- */
+/* PREPARE: host session setup off the first decode call (2026-11-27)        */
+/* ------------------------------------------------------------------------- */
+
+/* The first vm_send() of a session used to configure it: formats, both buffer
+ * sets, event subscriptions, and the stream start that makes the host create its
+ * MediaCodec decoder.  That is 86-122 ms (measured for H.264, HEVC, VP9 and AV1
+ * alike), spent inside the client's first DecoderEndFrame.  A browser's media
+ * clock is already running by then: with a 60 fps clip Chromium shows picture 0,
+ * skips to picture 3, then to 6, and counts the ones between as dropped.
+ *
+ * The coded size is known when the decoder is created, so the setup can start
+ * there, on a short-lived thread, while the client is still creating its output
+ * views and waiting for its first buffer.  Two details:
+ *
+ *  - Chromium creates a decoder only to probe and destroys it at once, for every
+ *    playback (the log shows create A, create B, destroy A).  The thread waits
+ *    VIRTIO_WDDM_PREPARE_DELAY_MS before it starts, and a destroy inside that
+ *    window cancels it, so the probe costs no host codec.
+ *  - Nothing else may use the session meanwhile.  decoder_prepare_join() is
+ *    called before the first send, before a flush or a reopen and before the
+ *    close; it cancels a prepare that has not started and waits for one that
+ *    has.  In the worst case the first EndFrame waits for the rest of the same
+ *    work it would have done itself.
+ *
+ * A driver without VM_IOCTL_PREPARE refuses the call and the first vm_send()
+ * configures as before.  VIRTIO_WDDM_PREPARE=0 turns the whole thing off (the
+ * A/B switch). */
+#define VIRTIO_WDDM_PREPARE_DELAY_MS 8u
+
+static double decoder_prepare_ms_since(LONGLONG start) {
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    return freq.QuadPart > 0
+        ? (double)(now.QuadPart - start) * 1000.0 / (double)freq.QuadPart : 0.0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* OWNED-CAPTURE (2026-11-27): the decoder's pictures in our own textures      */
+/* ------------------------------------------------------------------------- */
+/* Every picture used to be copied twice on its way to the application's
+ * texture: by the host into the media pool, and by this file out of the pool
+ * into a staging texture (the GPU then copies that into the output slice).
+ * Here the staging textures themselves are the decoder's picture buffers
+ * (d3d11_video_dxvk.h, VIRTIO_WDDM_VideoOwnedRing): their memory is guest RAM
+ * the GPU already sees, the media driver locks it and queues it on the host
+ * decoder, and a picture is one GPU copy away from the output slice the moment
+ * it is decoded.  On a host that decodes straight into guest memory nothing
+ * copies the pixels on any CPU; on one that decodes with MediaCodec its one copy
+ * lands here instead of in the pool.
+ *
+ * What changes for the rest of this file is small on purpose: MAP_FRAME still
+ * answers a picture (VM_FRAME_MAP.Flags says it is in buffer Index of ours),
+ * the upload becomes a CopySubresourceRegion, and RELEASE_FRAME is sent when the
+ * GPU has finished that copy instead of right away.
+ *
+ * VIRTIO_WDDM_OWNED=0 turns it off; =all also uses it for VP9 and AV1. */
+static BOOL decoder_owned_allowed(VIRTIO_WDDM_VideoDecoder *object) {
+    char value[8];
+    DWORD n;
+    BOOL all = FALSE;
+
+    if (!object || !object->session || !object->device || object->owned_disabled)
+        return FALSE;
+    if (VIRTIO_WDDM_PIPELINE || runtime_is_life(object) || !decoder_zerocopy_enabled(object))
+        return FALSE;
+    if (object->driver_version < VMEDIA_MAP_FRAME_MIN_DRIVER_VERSION)
+        return FALSE;
+    if (object->desc.OutputFormat != DXGI_FORMAT_NV12)
+        return FALSE;
+    n = GetEnvironmentVariableA("VIRTIO_WDDM_OWNED", value, (DWORD)sizeof(value));
+    if (n > 0 && n < (DWORD)sizeof(value)) {
+        if (value[0] == '0' || value[0] == 'n' || value[0] == 'N' || value[0] == 'o' ||
+            value[0] == 'O')
+            return FALSE;
+        all = value[0] == 'a' || value[0] == 'A';
+    }
+    return object->codec == VIRTIO_WDDM_CODEC_H264 || object->codec == VIRTIO_WDDM_CODEC_HEVC || all;
+}
+
+/* Forget the ring's place in the media driver (the session it was attached to
+ * is closed or flushed, which unlocked the pages there), and the textures too
+ * when `destroy`: a texture the GPU still copies from lives until that is done. */
+static void decoder_owned_forget(VIRTIO_WDDM_VideoDecoder *object, BOOL destroy) {
+    if (!object)
+        return;
+    object->owned_wanted = FALSE;
+    object->owned_attached = FALSE;
+    object->owned_pending = 0;
+    if (destroy)
+        virtio_wddm_dxvk_video_owned_destroy(&object->owned_ring);
+}
+
+/* Set the session up for our own picture buffers.  FALSE: the driver or the host
+ * does not do it, and the session is as it was (to be prepared the plain way). */
+static BOOL decoder_owned_prepare(VIRTIO_WDDM_VideoDecoder *object) {
+    if (!decoder_owned_allowed(object))
+        return FALSE;
+    if (!vm_prepare_owned(object->session, object->desc.SampleWidth, object->desc.SampleHeight)) {
+        UINT error = vm_last_error();
+        if (error == ERROR_INVALID_FUNCTION || error == ERROR_INVALID_PARAMETER ||
+            error == ERROR_NOT_SUPPORTED)
+            object->owned_disabled = TRUE; /* an older media driver: never ask again */
+        return FALSE;
+    }
+    object->owned_wanted = TRUE;
+    return TRUE;
+}
+
+/* Give back the buffers whose GPU copy has finished.  With `need` set, wait for
+ * the oldest ones until at most `keep` are still out: the decoder runs on what
+ * is left in its queue. */
+static void decoder_owned_reap(VIRTIO_WDDM_VideoDecoder *object, UINT keep, UINT wait_ms) {
+    UINT index, out = 0;
+
+    if (!object || !object->owned_attached || !object->owned_pending || !object->device)
+        return;
+    for (index = 0; index < object->owned_ring.count; index++)
+        out += (object->owned_pending >> index) & 1u;
+    for (index = 0; index < object->owned_ring.count; index++) {
+        UINT32 bit = 1u << index;
+        HRESULT hr;
+
+        if (!(object->owned_pending & bit))
+            continue;
+        if (out > keep && wait_ms) {
+            LARGE_INTEGER t0, t1, freq;
+            double ms;
+
+            QueryPerformanceCounter(&t0);
+            hr = virtio_wddm_dxvk_video_owned_idle(&object->owned_ring,
+                                                   object->device->base.pCtx1, index, wait_ms);
+            QueryPerformanceCounter(&t1);
+            QueryPerformanceFrequency(&freq);
+            ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+            object->owned_waits++;
+            object->owned_wait_ms += ms;
+            if (ms > object->owned_wait_worst_ms)
+                object->owned_wait_worst_ms = ms;
+        } else {
+            hr = virtio_wddm_dxvk_video_owned_idle(&object->owned_ring,
+                                                   object->device->base.pCtx1, index, 0u);
+        }
+        if (hr == S_FALSE)
+            continue; /* the GPU still reads it */
+        if (FAILED(hr))
+            ERROR("%s: buffer %u: the idle check failed 0x%08lx -> returned to the decoder "
+                  "anyway", __FUNCTION__, index, (unsigned long)hr);
+        object->owned_pending &= ~bit;
+        out--;
+        (void)decoder_release_index(object, index, "owned picture, GPU copy done");
+    }
+}
+
+/* The first access unit is with the host: learn the layout it decodes into, make
+ * textures of exactly that layout and hand them over.  FALSE leaves the session
+ * unusable for pictures (the caller reopens a plain one). */
+static BOOL decoder_owned_attach(VIRTIO_WDDM_VideoDecoder *object) {
+    VM_FORMAT_OUT format;
+    VM_ATTACH_OUT attached;
+    LONGLONG t0, t1, t2, t_made;
+    LARGE_INTEGER freq;
+    UINT count;
+    HRESULT hr;
+
+    QueryPerformanceFrequency(&freq);
+    { LARGE_INTEGER now; QueryPerformanceCounter(&now); t0 = now.QuadPart; }
+    if (!vm_wait_format(object->session, &format, 2000)) {
+        ERROR("%s: no picture format from the host (err=%u) -> a plain session instead",
+              __FUNCTION__, vm_last_error());
+        return FALSE;
+    }
+    { LARGE_INTEGER now; QueryPerformanceCounter(&now); t1 = now.QuadPart; }
+    if (format.FourCC != VIRTIO_WDDM_FOURCC_NV12) {
+        ERROR("%s: the host decodes into %08x, not NV12 -> a plain session instead",
+              __FUNCTION__, format.FourCC);
+        return FALSE;
+    }
+    /* What the decoder asks for, and room for the pictures whose GPU copy is
+     * still on its way: a client decodes in bursts (a browser hands over about
+     * four pictures at a time), and every buffer more than the room allows makes
+     * a picture wait for the GPU.  Five spare where a buffer is small, three
+     * where it is a 4K picture's 12 MiB. */
+    {
+        UINT spare = format.SizeImage <= (4u << 20) ? 5u : 3u;
+
+        count = format.MinBuffers + spare;
+        if (count < spare + 3u)
+            count = spare + 3u;
+        if (count > VIRTIO_WDDM_OWNED_MAX)
+            count = VIRTIO_WDDM_OWNED_MAX;
+        object->owned_keep = spare - 1u;
+    }
+    if (object->owned_ring.count != count || object->owned_ring.width != format.Stride ||
+        object->owned_ring.height != format.Height ||
+        object->owned_ring.length < ((format.SizeImage + 4095u) & ~4095u)) {
+        hr = virtio_wddm_dxvk_video_owned_create(object->device->base.pDev1,
+                                                 object->device->base.pCtx1, format.Stride,
+                                                 format.Height, format.SizeImage, count,
+                                                 &object->owned_ring);
+        if (FAILED(hr)) {
+            ERROR("%s: cannot make %u staging texture(s) of %ux%u for a picture of %u bytes "
+                  "(0x%08lx) -> a plain session instead", __FUNCTION__, count, format.Stride,
+                  format.Height, format.SizeImage, (unsigned long)hr);
+            return FALSE;
+        }
+    }
+    else {
+        /* The textures are kept across a flush.  A copy out of one that the GPU
+         * has not run yet must run before the decoder may write it again. */
+        UINT index;
+        for (index = 0; index < object->owned_ring.count; index++)
+            (void)virtio_wddm_dxvk_video_owned_idle(&object->owned_ring,
+                                                    object->device->base.pCtx1, index, 100u);
+    }
+    { LARGE_INTEGER now; QueryPerformanceCounter(&now); t_made = now.QuadPart; }
+    memset(&attached, 0, sizeof(attached));
+    if (!vm_attach_capture(object->session, (const uint64_t *)object->owned_ring.addresses,
+                           object->owned_ring.count, object->owned_ring.length, &attached)) {
+        ERROR("%s: the media driver did not take the %u texture(s) (err=%u) -> a plain session "
+              "instead", __FUNCTION__, object->owned_ring.count, vm_last_error());
+        return FALSE;
+    }
+    { LARGE_INTEGER now; QueryPerformanceCounter(&now); t2 = now.QuadPart; }
+    object->owned_format = format;
+    object->owned_attached = TRUE;
+    object->owned_pending = 0;
+    object->owned_attaches++;
+    object->owned_attach_ms = (double)(t2 - t0) * 1000.0 / (double)freq.QuadPart;
+    INFO("%s: the decoder writes into %u texture(s) of ours: %ux%u rows of %u bytes, picture "
+         "%u bytes, %u page run(s) in all (%u at most per texture), %s; format after %.1f ms, "
+         "attached %.1f ms later (attach #%llu): textures %.1f ms, pages locked %.1f ms, "
+         "host %.1f ms", __FUNCTION__, object->owned_ring.count,
+         format.Width, format.Height, format.Stride, format.SizeImage, attached.Runs,
+         attached.MaxRuns, format.DecodeOrder ? "pictures in decode order" : "host order",
+         (double)(t1 - t0) * 1000.0 / (double)freq.QuadPart,
+         (double)(t2 - t1) * 1000.0 / (double)freq.QuadPart,
+         (unsigned long long)object->owned_attaches,
+         (double)(t_made - t1) * 1000.0 / (double)freq.QuadPart,
+         (double)(attached.Timing & 0xffffu) / 10.0, (double)(attached.Timing >> 16) / 10.0);
+    return TRUE;
+}
+
+static DWORD WINAPI decoder_prepare_thread(LPVOID arg) {
+    VIRTIO_WDDM_VideoDecoder *object = arg;
+    LARGE_INTEGER t0;
+
+    if (WaitForSingleObject(object->prepare_cancel, VIRTIO_WDDM_PREPARE_DELAY_MS) ==
+        WAIT_OBJECT_0)
+        return 0; /* cancelled before it started: a probe decoder, or an early send */
+    QueryPerformanceCounter(&t0);
+    /* OWNED-CAPTURE: our own picture buffers where the driver and the host do
+     * that; the plain setup otherwise (the driver left the session untouched). */
+    if (decoder_owned_prepare(object) ||
+        vm_prepare(object->session, object->desc.SampleWidth, object->desc.SampleHeight)) {
+        InterlockedExchange(&object->prepare_result, 1);
+    } else {
+        object->prepare_error = vm_last_error();
+        InterlockedExchange(&object->prepare_result, 2);
+    }
+    object->prepare_ms = decoder_prepare_ms_since(t0.QuadPart);
+    return 0;
+}
+
+static void decoder_prepare_start(VIRTIO_WDDM_VideoDecoder *object) {
+    char value[8];
+    DWORD n;
+    LARGE_INTEGER now;
+
+    object->prepare_thread = NULL;
+    object->prepare_cancel = NULL;
+    object->prepare_result = 0;
+    object->prepare_error = 0;
+    object->prepare_ms = 0.0;
+    QueryPerformanceCounter(&now);
+    object->prepare_created_qpc = now.QuadPart;
+    if (!object->session || object->desc.SampleWidth == 0 || object->desc.SampleHeight == 0)
+        return;
+    n = GetEnvironmentVariableA("VIRTIO_WDDM_PREPARE", value, (DWORD)sizeof(value));
+    if (n > 0 && n < (DWORD)sizeof(value) &&
+        (value[0] == '0' || value[0] == 'n' || value[0] == 'N' || value[0] == 'o' ||
+         value[0] == 'O'))
+        return;
+    object->prepare_cancel = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!object->prepare_cancel)
+        return;
+    object->prepare_thread = CreateThread(NULL, 0, decoder_prepare_thread, object, 0, NULL);
+    if (!object->prepare_thread) {
+        CloseHandle(object->prepare_cancel);
+        object->prepare_cancel = NULL;
+    }
+}
+
+/* Must run before anything else uses or replaces object->session. */
+static void decoder_prepare_join(VIRTIO_WDDM_VideoDecoder *object, const char *before) {
+    LARGE_INTEGER t0;
+    double waited;
+    LONG result;
+
+    if (!object || !object->prepare_thread)
+        return;
+    QueryPerformanceCounter(&t0);
+    SetEvent(object->prepare_cancel);
+    WaitForSingleObject(object->prepare_thread, INFINITE);
+    CloseHandle(object->prepare_thread);
+    CloseHandle(object->prepare_cancel);
+    object->prepare_thread = NULL;
+    object->prepare_cancel = NULL;
+    waited = decoder_prepare_ms_since(t0.QuadPart);
+    result = object->prepare_result;
+    if (result == 1)
+        INFO("%s: host session was set up in the background in %.1f ms; %s came %.1f ms "
+             "after the decoder was created and waited %.1f ms for it", __FUNCTION__,
+             object->prepare_ms, before,
+             decoder_prepare_ms_since(object->prepare_created_qpc), waited);
+    else if (result == 2)
+        INFO("%s: background session setup refused (err=%lu%s) after %.1f ms -> the "
+             "first send configures the session (%s)", __FUNCTION__,
+             (unsigned long)object->prepare_error,
+             object->prepare_error == ERROR_INVALID_FUNCTION
+                 ? ": this driver has no VM_IOCTL_PREPARE" : "",
+             object->prepare_ms, before);
+    else
+        VERBOSE("%s: background session setup cancelled before it started (%s, %.1f ms "
+                "after the decoder was created)", __FUNCTION__, before,
+                decoder_prepare_ms_since(object->prepare_created_qpc));
+}
+
 static HRESULT APIENTRY virtio_wddm_video_create_video_decoder(
     D3D10DDI_HDEVICE hDevice, CONST D3D11_1DDIARG_CREATEVIDEODECODER *pArgs,
     D3D11_1DDI_HDECODE hDecode, D3D11_1DDI_HRTDECODE hRTDecode) {
@@ -1847,6 +2219,7 @@ static HRESULT APIENTRY virtio_wddm_video_create_video_decoder(
             tritonSetTextureSyncHook(decoder_texture_sync_hook);
         }
     }
+    decoder_prepare_start(object);
     return S_OK;
 }
 
@@ -1868,6 +2241,7 @@ static BOOL decoder_flush_session(VIRTIO_WDDM_VideoDecoder *object, const char *
     if (runtime_is_life(object)) return decoder_life_flush(object, reason);
     if (!object || !decoder_session_borrow(object))
         return FALSE;
+    decoder_prepare_join(object, "a flush");
     if (object->driver_version < VMEDIA_FLUSH_MIN_DRIVER_VERSION) {
         VERBOSE("%s: driver 0x%08x predates VM_IOCTL_FLUSH (needs 0x%08x) -> not flushing (%s)",
                 __FUNCTION__, object->driver_version, (UINT)VMEDIA_FLUSH_MIN_DRIVER_VERSION,
@@ -1889,6 +2263,10 @@ static BOOL decoder_flush_session(VIRTIO_WDDM_VideoDecoder *object, const char *
         return FALSE;
     }
     object->flushes++;
+    /* OWNED-CAPTURE: the flushed host session is closed, which unlocked our
+     * textures in the media driver; the fresh one starts as the first did. */
+    decoder_owned_forget(object, FALSE);
+    (void)decoder_owned_prepare(object);
     object->aus_dropped += fout.DroppedAu;
     object->frames_dropped += fout.DroppedFrames;
     object->media_token = fout.SessionToken;
@@ -1925,6 +2303,7 @@ static VOID APIENTRY virtio_wddm_video_destroy_video_decoder(
                           (void *)object, object ? object->magic : 0);
     if (!object || object->magic != VIRTIO_WDDM_VIDEO_MAGIC_DECODE)
         return;
+    decoder_prepare_join(object, "the decoder's destruction");
     pipeline_life_detach(object); /* transfers session; never closes on DDI */
     if (object->session) {
         /* §5.4 DEFERRED: unlink from the sync registry FIRST (under its own lock,
@@ -1950,6 +2329,17 @@ static VOID APIENTRY virtio_wddm_video_destroy_video_decoder(
         if (object->submits > 0)
             destroy_flush = decoder_flush_session(object, "destroy");
         vm_close(object->session);
+        if (object->owned_attaches)
+            INFO("%s: destroy: %llu picture(s) decoded straight into our textures (%llu "
+                 "attach(es), last one %.1f ms, %llu wait(s) for the GPU: %.1f ms in all, "
+                 "%.2f ms at worst)", __FUNCTION__,
+                 (unsigned long long)object->owned_frames,
+                 (unsigned long long)object->owned_attaches, object->owned_attach_ms,
+                 (unsigned long long)object->owned_waits, object->owned_wait_ms,
+                 object->owned_wait_worst_ms);
+        /* OWNED-CAPTURE: only now -- the media driver held the textures' pages
+         * until the session closed. */
+        decoder_owned_forget(object, TRUE);
         INFO("%s: destroy: flush(es)=%llu, dropped %llu AU / %llu frame(s) "
              "(destroy flush=%d, frame_num-triggered=%llu, frame_num advances=%llu)",
              __FUNCTION__,
@@ -2457,6 +2847,7 @@ static BOOL decoder_reopen_session(VIRTIO_WDDM_VideoDecoder *object) {
     VM_SESSION *session;
     UINT open_codec;
 
+    decoder_prepare_join(object, "a session reopen");
     if (!object)
         return FALSE;
     if (object->session) {
@@ -2490,6 +2881,10 @@ static BOOL decoder_reopen_session(VIRTIO_WDDM_VideoDecoder *object) {
     object->session = session;
     object->session_id = open_out.SessionId;
     object->reopens++;
+    /* OWNED-CAPTURE: the old session is closed (its lock on our textures with
+     * it); the fresh one is set up the same way unless that is what failed. */
+    decoder_owned_forget(object, object->owned_disabled);
+    (void)decoder_owned_prepare(object);
     /* P-BATCH AV1: the host decoder's whole DPB (and the sequence header) lived
      * in the session that just went away.  There is nothing to re-send for the
      * pictures already decoded, so the next access unit has to start from a key
@@ -2595,6 +2990,11 @@ static BOOL decoder_fields_from_pic_params(VIRTIO_WDDM_VideoDecoder *object) {
     unsigned map_units;
 
     memset(f, 0, sizeof(*f));
+    if (object->qmatrix_valid) {
+        f->have_scaling_lists = 1;
+        memcpy(f->scaling_4x4, object->qmatrix.bScalingLists4x4, sizeof(f->scaling_4x4));
+        memcpy(f->scaling_8x8, object->qmatrix.bScalingLists8x8, sizeof(f->scaling_8x8));
+    }
     f->frame_width_mbs = (unsigned)p->wFrameWidthInMbsMinus1 + 1u;
     /* Chromium fills wFrameHeightInMbsMinus1 from
      * H264SPS::pic_height_in_map_units_minus1 (d3d_h264_accelerator.cc:173),
@@ -2756,11 +3156,33 @@ static UINT decoder_synth_parameter_sets(VIRTIO_WDDM_VideoDecoder *object,
  *     the 1 AU -> 1 vm_get_frame() contract (same choice as the H.264 SPS).
  * The PPS id is not in the struct either; it comes from the first slice header
  * of the access unit (hevc_first_slice_pps_id). */
+/* Is the client's decoded picture buffer empty for this picture?  RefPicList
+ * names every picture the client still holds as a reference; 0xFF marks an
+ * unused entry.  Empty at a picture that is not the first one means the client
+ * started over there (a seek, or its decoder was reset). */
+static BOOL decoder_hevc_no_references(const DXVA_PicParams_HEVC *p) {
+    unsigned i;
+    for (i = 0; i < 15u; i++)
+        if (p->RefPicList[i].bPicEntry != 0xFFu)
+            return FALSE;
+    return TRUE;
+}
+
 static BOOL decoder_hevc_fields_from_pic_params(VIRTIO_WDDM_VideoDecoder *object) {
     const DXVA_PicParams_HEVC *p = &object->hevc_pic;
     HevcParamSetFields *f = &object->hevc_fields;
 
     memset(f, 0, sizeof(*f));
+    if (object->hevc_qmatrix_valid) {
+        const DXVA_Qmatrix_HEVC *q = &object->hevc_qmatrix;
+        f->have_scaling_lists = 1;
+        memcpy(f->scaling_4x4, q->ucScalingLists0, sizeof(f->scaling_4x4));
+        memcpy(f->scaling_8x8, q->ucScalingLists1, sizeof(f->scaling_8x8));
+        memcpy(f->scaling_16x16, q->ucScalingLists2, sizeof(f->scaling_16x16));
+        memcpy(f->scaling_32x32, q->ucScalingLists3, sizeof(f->scaling_32x32));
+        memcpy(f->scaling_dc_16x16, q->ucScalingListDCCoefSizeID2, sizeof(f->scaling_dc_16x16));
+        memcpy(f->scaling_dc_32x32, q->ucScalingListDCCoefSizeID3, sizeof(f->scaling_dc_32x32));
+    }
     f->vps_id = 0; /* the SPS we emit references VPS 0 and we emit VPS 0 */
     f->sps_id = 0;
     f->pic_width_in_min_cbs = p->PicWidthInMinCbsY;
@@ -3921,20 +4343,47 @@ static HRESULT decoder_submit_buffer_data(
             continue;
         }
 
-        /* P2-2i: Chromium always submits DXVA_Qmatrix_H264 (d3d_h264_accelerator.cc
-         * :311-369), filled with the effective 4x4/8x8 scaling lists. When the
-         * stream has no custom lists these are the H.264 defaults, which the
-         * host decoder applies anyway because our synthesised SPS/PPS carry no
-         * scaling matrices (seq/pic_scaling_matrix_present_flag = 0). A stream
-         * with custom quantisation matrices would decode with default lists
-         * instead -- logged once so the log shows when that caveat applies. */
+        /* Clients submit DXVA_Qmatrix_H264 with every picture, filled with the
+         * 4x4/8x8 scaling lists in effect (flat 16 when the stream has none).
+         * They are kept here and written into the PPS that EndFrame synthesises
+         * (h264_write_pps); before 2026-11-27 they were dropped, and a stream
+         * with custom quantisation matrices was decoded with flat ones.  Read
+         * through the mapped range when the batch map covered this buffer, so a
+         * normal frame still costs no extra GPU read-back. */
         if (buffer->BufferType ==
             D3D11_1DDI_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX) {
+            if (object->codec == VIRTIO_WDDM_CODEC_H264 &&
+                buffer->DataSize >= sizeof(DXVA_Qmatrix_H264)) {
+                DXVA_Qmatrix_H264 lists;
+                resource = buffer->hResource.pDrvPrivate;
+                if (resource && resource->base.pResource &&
+                    SUCCEEDED(decoder_read_submit_buffer(
+                        device, resource, buffer->DataOffset,
+                        (UINT)sizeof(lists), &lists, mapped ? &mapped[i] : NULL))) {
+                    object->qmatrix = lists;
+                    object->qmatrix_valid = TRUE;
+                }
+            } else if (object->codec == VIRTIO_WDDM_CODEC_HEVC &&
+                       buffer->DataSize >= sizeof(DXVA_Qmatrix_HEVC)) {
+                /* Same for HEVC: the lists go into the synthesised PPS
+                 * (hevc_write_scaling_list_data). */
+                resource = buffer->hResource.pDrvPrivate;
+                if (resource && resource->base.pResource &&
+                    SUCCEEDED(decoder_read_submit_buffer(
+                        device, resource, buffer->DataOffset,
+                        (UINT)sizeof(object->hevc_qmatrix_scratch),
+                        &object->hevc_qmatrix_scratch, mapped ? &mapped[i] : NULL))) {
+                    object->hevc_qmatrix = object->hevc_qmatrix_scratch;
+                    object->hevc_qmatrix_valid = TRUE;
+                }
+            }
             if (!object->qmatrix_seen && buffer->DataSize) {
                 object->qmatrix_seen = TRUE;
-                INFO("%s: client submitted a %u B quantization matrix (normal for "
-                     "Chromium); scaling lists are not forwarded, default lists "
-                     "are used", __FUNCTION__, buffer->DataSize);
+                INFO("%s: client submitted a %u B quantization matrix: %s",
+                     __FUNCTION__, buffer->DataSize,
+                     (object->qmatrix_valid || object->hevc_qmatrix_valid)
+                         ? "scaling lists kept for the synthesised PPS"
+                         : "not used for this codec");
             }
             continue;
         }
@@ -4065,8 +4514,10 @@ static void *decoder_map_h26x_submit(
         (object->codec != VIRTIO_WDDM_CODEC_H264 && object->codec != VIRTIO_WDDM_CODEC_HEVC))
         return NULL;
 
-    VIRTIO_WDDM_VideoReadRange pair[2] = {0};
-    UINT indices[2];
+    /* Slot 2 is optional: the quantisation matrix (H.264 or HEVC), read every
+     * frame since the scaling lists are forwarded. */
+    VIRTIO_WDDM_VideoReadRange pair[3] = {0};
+    UINT indices[3];
     for (UINT i = 0; i < count; ++i) {
         const D3D11_1DDI_VIDEO_DECODER_BUFFER_DESC *buffer = &buffers[i];
         UINT size = buffer->DataSize;
@@ -4085,10 +4536,19 @@ static void *decoder_map_h26x_submit(
                 object->bitstream_size > VIRTIO_WDDM_MAX_ACCESS_UNIT_BYTES - size)
                 return NULL;
             break;
+        case D3D11_1DDI_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX:
+            size = object->codec == VIRTIO_WDDM_CODEC_HEVC
+                ? sizeof(DXVA_Qmatrix_HEVC) : sizeof(DXVA_Qmatrix_H264);
+            if (buffer->DataSize < size || pair[2].resource)
+                continue;
+            slot = 2;
+            break;
         default:
             continue;
         }
         VIRTIO_WDDM_Resource *resource = buffer->hResource.pDrvPrivate;
+        if (slot == 2 && (!resource || !resource->base.pResource))
+            continue; /* the matrix is optional: fall back to the read-back path */
         if (pair[slot].resource || !resource || !resource->base.pResource)
             return NULL;
         indices[slot] = i;
@@ -4097,12 +4557,15 @@ static void *decoder_map_h26x_submit(
     }
 
     void *staging = NULL;
+    UINT ranges = pair[2].resource ? 3u : 2u;
     if (!pair[0].resource || !pair[1].resource ||
         FAILED(virtio_wddm_dxvk_video_map_buffer_ranges(
-            device->base.pDev1, device->base.pCtx1, pair, 2, &staging)))
+            device->base.pDev1, device->base.pCtx1, pair, ranges, &staging)))
         return NULL;
     mapped[indices[0]] = pair[0];
     mapped[indices[1]] = pair[1];
+    if (ranges == 3u)
+        mapped[indices[2]] = pair[2];
     return staging;
 }
 
@@ -4403,6 +4866,16 @@ static BOOL decoder_release_index(VIRTIO_WDDM_VideoDecoder *object, UINT32 index
 static void decoder_drop_direct(VIRTIO_WDDM_VideoDecoder *object) {
     if (!object->direct_active)
         return;
+    if (object->direct_map.Flags & VM_FRAME_MAP_FLAG_OWNED) {
+        /* OWNED-CAPTURE: the picture is in a texture of ours and the GPU copy
+         * out of it is only queued.  The decoder must not get the buffer back
+         * before that copy ran, so it is released by decoder_owned_reap(). */
+        if (object->direct_map.Index < 32u)
+            object->owned_pending |= 1u << object->direct_map.Index;
+        object->direct_active = FALSE;
+        object->direct_frames++;
+        return;
+    }
     /* PIPELINE (2026-10-25): the same lock the worker takes around its ioctls,
      * so RELEASE_FRAME and the next MAP_FRAME cannot overlap. */
     pipeline_session_lock(object);
@@ -4461,6 +4934,8 @@ static void decoder_release_stray_frame(VIRTIO_WDDM_VideoDecoder *object) {
 
     if (!object || !decoder_session_borrow(object))
         return;
+    if (object->owned_wanted)
+        return; /* OWNED-CAPTURE: every buffer is released by its own index */
     pipeline_session_lock(object);
     /* MAPPINGONE (2026-10-25): Index 0xFFFFFFFF means "release whatever is
      * mapped", and in pipeline mode that can be a capture buffer a *job* still
@@ -9444,6 +9919,23 @@ static BOOL decoder_decode_unit(VIRTIO_WDDM_VideoDecoder *object,
     if (!decoder_send_unit(object, data, size, width, height, timing, &send_w,
                            &send_h))
         return FALSE;
+    if (object->owned_wanted && !object->owned_attached && !decoder_owned_attach(object)) {
+        /* OWNED-CAPTURE: this session cannot give pictures (it has no picture
+         * queue).  A plain one takes over for good, and since the unit that was
+         * just sent started the session, it starts the new one as well. */
+        object->owned_disabled = TRUE;
+        if (!decoder_reopen_session(object)) {
+            decoder_fail_frame(object, E_FAIL);
+            return FALSE;
+        }
+        if (!decoder_send_unit(object, data, size, width, height, timing, &send_w, &send_h))
+            return FALSE;
+    }
+    if (object->owned_attached) {
+        /* Buffers whose GPU copy is done go back to the decoder; it keeps
+         * running as long as no more than two are still out. */
+        decoder_owned_reap(object, object->owned_keep ? object->owned_keep : 2u, 100u);
+    }
 
 
     /* P-BATCH P010: the scratch buffer has to hold whichever layout the host
@@ -9472,6 +9964,35 @@ static BOOL decoder_decode_unit(VIRTIO_WDDM_VideoDecoder *object,
         object->last_copy_ms = 0.0;
         object->last_get_polls = 0;
         return TRUE;
+    }
+    if (object->owned_attached) {
+        /* OWNED-CAPTURE: there is no pool buffer to copy the picture out of; it
+         * can only arrive in one of our textures.  One more wait, then the
+         * picture is lost like any other that timed out. */
+        g0 = decoder_qpc_now();
+        if (object->direct_ok && decoder_try_direct_frame(object, info)) {
+            timing->elapsed_ms = GetTickCount() - start;
+            g1 = decoder_qpc_now();
+            timing->get_ms = decoder_qpc_ms(g0, g1);
+            timing->wait_ms = timing->get_ms;
+            timing->copy_ms = 0.0;
+            object->last_wait_ms = timing->wait_ms;
+            object->last_copy_ms = 0.0;
+            object->last_get_polls = 0;
+            return TRUE;
+        }
+        timing->last_error = vm_last_error();
+        ERROR("%s: no picture in our textures after %lu ms (err=%u, direct_ok=%d) -> E_FAIL",
+              __FUNCTION__, (unsigned long)(GetTickCount() - start), timing->last_error,
+              (int)object->direct_ok);
+        if (!object->direct_ok) {
+            /* The mapped route was given up for this session, and without it an
+             * owned session has no way to hand a picture over: start a plain one. */
+            object->owned_disabled = TRUE;
+            (void)decoder_reopen_session(object);
+        }
+        decoder_fail_frame(object, E_FAIL);
+        return FALSE;
     }
 
     need = send_w * send_h * 3u + send_w * 16u + 4096u;
@@ -9910,6 +10431,17 @@ static VOID APIENTRY virtio_wddm_video_video_decoder_end_frame(
         return;
     }
     object->frame_open = FALSE;
+    /* The first send must find the background session setup finished (or not
+     * started): see decoder_prepare_start. */
+    decoder_prepare_join(object, "the first EndFrame");
+    if (!object->owned_checked) {
+        /* OWNED-CAPTURE: the background setup did not run (this EndFrame came
+         * first, or it is switched off), so the session is still untouched and
+         * can be set up for our own picture buffers here. */
+        object->owned_checked = TRUE;
+        if (!object->owned_wanted && object->prepare_result == 0 && object->bytes_sent == 0)
+            (void)decoder_owned_prepare(object);
+    }
     if (pipeline_admission_terminal(object)) {
         if (object->pending_error == S_OK) object->pending_error = E_FAIL;
         return; /* reject before any builder/DPB mutation */
@@ -10083,10 +10615,17 @@ static VOID APIENTRY virtio_wddm_video_video_decoder_end_frame(
                             frame_index + 1u, object->vp9_unit.count, hdr.frame_type,
                             (int)intra, frame_size);
                 }
-                /* Same new-sequence rule as the H.264 IDR path: a key frame
-                 * after a visible gap, or with a different geometry, means the
-                 * old host session still holds references from another position,
-                 * so flush it before this picture goes in. */
+                /* A key frame with a different geometry needs a fresh host
+                 * session.  A key frame after a pause does NOT (2026-11-27): it
+                 * resets the decoder's references by itself.  The old rule also
+                 * flushed when 120 ms or more had passed since the previous
+                 * picture; a browser hands over pictures in bursts, so that is
+                 * every key frame that opens a burst at 24/25 fps and about
+                 * every second one at 30 fps -- each time the host decoder was
+                 * torn down and the session set up again (about 90 ms), and
+                 * frames were dropped around the key frame (a 24 fps clip with
+                 * a key frame per second: 20 host sessions for 20 s, 34 of 480
+                 * frames dropped). */
                 if (intra && object->vp9_frames > 0) {
                     LARGE_INTEGER now;
                     LONGLONG gap_ms = 0;
@@ -10100,7 +10639,7 @@ static VOID APIENTRY virtio_wddm_video_video_decoder_end_frame(
                     geometry_changed = object->last_width != 0 &&
                                        (object->last_width != width ||
                                         object->last_height != height);
-                    if (gap_ms >= 120 || geometry_changed) {
+                    if (geometry_changed) {
                         snprintf(flush_reason, sizeof(flush_reason),
                                  "VP9 key frame, gap=%lld ms, geometry change=%d",
                                  (long long)gap_ms, (int)geometry_changed);
@@ -10191,6 +10730,8 @@ static VOID APIENTRY virtio_wddm_video_video_decoder_end_frame(
         const char *params_source = "no";
         BOOL in_band;
         BOOL irap;
+        BOOL hevc_restart = FALSE;        /* this CRA goes out as BLA */
+        unsigned first_nal_type;
         BOOL params_changed = FALSE;
         UINT before_params_size = object->hevc_params_size;
         UINT8 before_head[16];
@@ -10210,12 +10751,10 @@ static VOID APIENTRY virtio_wddm_video_video_decoder_end_frame(
         /* Sequence start: the first VCL NAL is BLA/IDR/CRA.  PicParams carries
          * the same flags and is used when the access unit has no slice at all. */
         irap = FALSE;
-        {
-            unsigned nal_type =
-                hevc_first_slice_nal_type(object->bitstream, object->bitstream_size);
-            if (nal_type != 0xffffffffu)
-                irap = hevc_nal_is_irap(nal_type) ? TRUE : FALSE;
-        }
+        first_nal_type =
+            hevc_first_slice_nal_type(object->bitstream, object->bitstream_size);
+        if (first_nal_type != 0xffffffffu)
+            irap = hevc_nal_is_irap(first_nal_type) ? TRUE : FALSE;
         if (!irap && object->hevc_pic_this_frame && object->hevc_pic.IrapPicFlag)
             irap = TRUE;
         if (irap)
@@ -10240,13 +10779,64 @@ static VOID APIENTRY virtio_wddm_video_video_decoder_end_frame(
             }
             geometry_changed = object->last_width != 0 &&
                                (object->last_width != width || object->last_height != height);
-            if (gap_ms >= 120 || params_changed || geometry_changed) {
+            /* New-sequence rule (2026-11-27).  The old rule flushed the host
+             * session at every IRAP that came 120 ms or more after the previous
+             * picture.  A browser hands over its pictures in bursts (about four
+             * at a time), so at 30 fps the pause before a burst is right at
+             * 120 ms and at 24/25 fps it is always longer: ordinary key frames
+             * tore the host decoder down and paid the whole session setup again
+             * (about 90 ms), and after an open-GOP CRA the leading pictures lost
+             * their references.  A fast seek, on the other hand, came in under
+             * 120 ms and was missed: the host then met a CRA whose reference set
+             * names pictures of another position and returned nothing, which
+             * ended playback.
+             *
+             * What actually marks a restart is in the picture parameters: the
+             * client's decoded picture buffer is empty at a picture that is not
+             * the first.  An IDR needs nothing (it resets the decoder itself).
+             * A CRA is sent as BLA instead -- the standard's own way to say
+             * "decoding starts here" (HandleCraAsBlaFlag): the host drops its
+             * old pictures and restarts picture order counting, with no flush
+             * and no session setup.  Only new parameter sets or a new picture
+             * size still need the flush. */
+            if (params_changed || geometry_changed) {
                 snprintf(flush_reason, sizeof(flush_reason),
                          "HEVC IRAP, gap=%lld ms, new VPS/SPS/PPS=%d, geometry "
                          "change=%d", (long long)gap_ms, (int)params_changed,
                          (int)geometry_changed);
                 decoder_flush_session(object, flush_reason);
+            } else if (first_nal_type == 21u /* CRA_NUT */ &&
+                       object->hevc_pic_this_frame &&
+                       decoder_hevc_no_references(&object->hevc_pic)) {
+                hevc_restart = TRUE;
+                object->hevc_restarts++;
+                INFO("%s: HEVC CRA with an empty reference set after %llu picture(s) "
+                     "(gap %lld ms): the client restarted here -> sent as BLA "
+                     "(restart #%llu)", __FUNCTION__,
+                     (unsigned long long)object->hevc_frames, (long long)gap_ms,
+                     (unsigned long long)object->hevc_restarts);
             }
+        }
+        /* RASL pictures of a CRA where decoding restarted reference pictures
+         * from before it, which neither the client nor the host has.  The
+         * client still submits them (it decodes them and never shows them); the
+         * host, after a BLA, skips them and returns nothing, so waiting for a
+         * picture would run into the 2 x 1000 ms timeout and fail the frame --
+         * the same trap as VP9's hidden pictures.  They are not sent: there is
+         * no picture to make and nothing later may reference them (a trailing
+         * picture cannot reference a leading one).  The next IRAP ends this. */
+        if (irap)
+            object->hevc_skip_rasl = hevc_restart;
+        else if (object->hevc_skip_rasl &&
+                 (first_nal_type == 8u /* RASL_N */ || first_nal_type == 9u /* RASL_R */)) {
+            object->hevc_rasl_skipped++;
+            if (object->hevc_rasl_skipped <= 4u)
+                INFO("%s: HEVC RASL picture after a restart (%u B): not decodable "
+                     "and never shown -> not sent (%llu so far)", __FUNCTION__,
+                     object->bitstream_size,
+                     (unsigned long long)object->hevc_rasl_skipped);
+            object->hevc_pic_this_frame = FALSE;
+            return;
         }
 
         if (in_band) {
@@ -10289,6 +10879,9 @@ static VOID APIENTRY virtio_wddm_video_video_decoder_end_frame(
                       __FUNCTION__, (int)object->hevc_pic_valid, (int)in_band,
                       object->hevc_params_size);
         }
+        if (hevc_restart)
+            (void)hevc_retype_nals((uint8_t *)send_data, send_size, 21u /* CRA */,
+                                   17u /* BLA_W_RADL */);
         if (object->hevc_frames == 0) {
             INFO("%s: first HEVC access unit %u B -> %u B sent (VPS/SPS/PPS source=%s, "
                  "%u B prefix, Irap=%d, pps=%u)", __FUNCTION__,
@@ -11361,7 +11954,11 @@ static VOID APIENTRY virtio_wddm_video_video_decoder_end_frame(
                 params_changed = TRUE;
             geometry_changed = object->last_width != 0 &&
                                (object->last_width != width || object->last_height != height);
-            if (idr && (gap_ms >= 120 || params_changed || geometry_changed)) {
+            /* An IDR after a pause needs no flush (2026-11-27, see the VP9 and
+             * HEVC paths): it resets the decoder itself.  Flushing on a 120 ms
+             * pause rebuilt the host session at ordinary key frames.  A seek to
+             * a non-IDR picture is still caught by the frame_num rule below. */
+            if (idr && (params_changed || geometry_changed)) {
                 snprintf(flush_reason, sizeof(flush_reason),
                          "IDR, gap=%lld ms, new SPS/PPS=%d, geometry change=%d",
                          (long long)gap_ms, (int)params_changed, (int)geometry_changed);
@@ -11521,6 +12118,15 @@ static VOID APIENTRY virtio_wddm_video_video_decoder_end_frame(
              width, height);
     }
 
+    if (object->direct_active && (object->direct_map.Flags & VM_FRAME_MAP_FLAG_OWNED)) {
+        /* OWNED-CAPTURE: the size is the decoder's buffer (rows padded to its
+         * own alignment, e.g. 1280x736 for a 720-line stream); the picture is
+         * the part of it the surface has. */
+        if (info.Width > width)
+            info.Width = width;
+        if (info.Height > height)
+            info.Height = height;
+    }
     if (info.Width == 0 || info.Height == 0 || info.Width > width ||
         info.Height > height) {
         ERROR("%s: decoded %ux%u does not fit the %ux%u surface -> E_FAIL", __FUNCTION__,
@@ -11785,6 +12391,17 @@ static VOID APIENTRY virtio_wddm_video_video_decoder_end_frame(
     VIRTIO_WDDM_VideoUploadPool *upload_pool = NULL;
     if (!pipeline_used && (object->codec == VIRTIO_WDDM_CODEC_H264 || object->codec == VIRTIO_WDDM_CODEC_HEVC))
         upload_pool = &object->upload_pool;
+    if (!pipeline_used && object->direct_active &&
+        (object->direct_map.Flags & VM_FRAME_MAP_FLAG_OWNED) && upload_src == frame_src &&
+        !host_p010) {
+        /* OWNED-CAPTURE: the picture is already in a staging texture of ours;
+         * the GPU copies it into the output slice and no CPU touches it. */
+        hr = virtio_wddm_dxvk_video_owned_copy(&object->owned_ring, device->base.pCtx1,
+                                               object->direct_map.Index, target_texture,
+                                               subresource, info.Width, info.Height);
+        if (SUCCEEDED(hr))
+            object->owned_frames++;
+    } else
     hr = virtio_wddm_dxvk_video_upload_frame(upload_pool, device->base.pCtx1,
                                             target_texture, subresource,
                                             upload_src, info.Width, info.Height,
