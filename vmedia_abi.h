@@ -82,6 +82,7 @@
 
 #define VM_ENCODER_ABI_VERSION 1u
 #define VM_ENCODER_CONFIG_CBR 1u
+#define VM_ENCODER_CONFIG_QP_SHIFT 8u
 #define VM_ENCODER_INPUT_FORCE_KEYFRAME 1u
 #define VM_ENCODER_EVENT_INPUT_DONE 1u
 #define VM_ENCODER_EVENT_OUTPUT_DONE 2u
@@ -257,7 +258,7 @@ typedef struct _VM_ENCODER_CONFIG {
     uint32_t       FrameRateDen;  /* frame rate denominator */
     uint32_t       Bitrate;  /* target bitrate in bits per second */
     uint32_t       GopFrames;  /* maximum keyframe interval */
-    uint32_t       Flags;  /* mode flags: 0 = VBR (default), VM_ENCODER_CONFIG_CBR = CBR; other bits must be 0 */
+    uint32_t       Flags;  /* 0 = VBR, CBR = bit 0, fixed QP = (QP + 1) in bits 8..13 */
     uint32_t       Colorimetry;  /* V4L2 colorspace, quantization and transfer in successive low bytes.
                                   * Zero preserves the backend's default colorimetry. */
 } VM_ENCODER_CONFIG;
