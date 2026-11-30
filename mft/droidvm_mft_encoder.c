@@ -129,6 +129,7 @@ typedef struct DvmEncoder {
     UINT32                            mean_bitrate;
     UINT32                            rate_control_mode;
     UINT32                            quality;
+    ULONGLONG                         input_tick;
     UINT32                            max_refs;
     UINT32                            pending_ltr; /* slot + 1, zero when idle */
     UINT32                            gop_size;
@@ -147,7 +148,14 @@ typedef struct DvmEncoder {
 
 static void post_event(DvmEncoder *m, MediaEventType type, HRESULT hr)
 {
-    if (m->events != NULL)
+    if (m->events && type == METransformNeedInput) {
+        IMFMediaEvent *event = NULL;
+        if (SUCCEEDED(MFCreateMediaEvent(type, &GUID_NULL, hr, NULL, &event))) {
+            if (SUCCEEDED(IMFMediaEvent_SetUINT32(event, &MF_EVENT_MFT_INPUT_STREAM_ID, 0)))
+                IMFMediaEventQueue_QueueEvent(m->events, event);
+            IMFMediaEvent_Release(event);
+        }
+    } else if (m->events != NULL)
         IMFMediaEventQueue_QueueEventParamVar(m->events, type, &GUID_NULL, hr,
                                               NULL);
 }
@@ -253,6 +261,16 @@ static DWORD WINAPI encoder_worker(void *arg)
             if (!ok) {
                 HeapFree(GetProcessHeap(), 0, bytes);
                 if (error == ERROR_SEM_TIMEOUT || error == ERROR_TIMEOUT) {
+                    /* Prefer HaveOutput for reference-controlled encoding. A
+                     * buffering codec still gets another input after 250 ms. */
+                    EnterCriticalSection(&m->lock);
+                    post = m->max_refs > 1 && m->streaming && !m->draining &&
+                           !m->worker_stop && !m->need_input_posted && m->inflight &&
+                           m->inflight + m->packet_count < DVM_MAX_INFLIGHT &&
+                           GetTickCount64() - m->input_tick >= 250;
+                    if (post) m->need_input_posted = 1;
+                    LeaveCriticalSection(&m->lock);
+                    if (post) post_event(m, METransformNeedInput, S_OK);
                     WaitForSingleObject(m->wake_event,2);
                     continue;
                 }
@@ -1134,7 +1152,7 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessInput_impl(IMFTransform *This, DWORD
     LeaveCriticalSection(&m->io_lock);
     if(FAILED(hr)){HeapFree(GetProcessHeap(),0,nv12);goto fail_slot;}
     HeapFree(GetProcessHeap(),0,nv12);
-    EnterCriticalSection(&m->lock);m->pending_ltr=0;if(in.Flags&VM_ENCODER_INPUT_FORCE_KEYFRAME)m->force_keyframe=0;m->frames_in++;if(m->inflight+m->packet_count<DVM_MAX_INFLIGHT&&!m->need_input_posted&&!m->draining){m->need_input_posted=1;post=1;}LeaveCriticalSection(&m->lock);
+    EnterCriticalSection(&m->lock);m->pending_ltr=0;if(in.Flags&VM_ENCODER_INPUT_FORCE_KEYFRAME)m->force_keyframe=0;m->frames_in++;m->input_tick=GetTickCount64();if(m->max_refs==1 && m->inflight+m->packet_count<DVM_MAX_INFLIGHT&&!m->need_input_posted&&!m->draining){m->need_input_posted=1;post=1;}LeaveCriticalSection(&m->lock);
     if(m->wake_event)SetEvent(m->wake_event);if(post)post_event(m,METransformNeedInput,S_OK);
     return S_OK;
 fail_slot:
