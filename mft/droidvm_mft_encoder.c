@@ -31,6 +31,9 @@ static const GUID k_codec_gop_size = {
     0x95f31b26, 0x95a4, 0x41aa,
     { 0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1 }
 };
+static const GUID k_codec_max_refs = {
+    0x964829ed, 0x94f9, 0x43b4, { 0xb7,0x4d,0xef,0x40,0x94,0x4b,0x69,0xa0 }
+};
 static const GUID k_codec_quality = {
     0xfcbf57a3, 0x7ea5, 0x4b0c,
     { 0x96, 0x44, 0x69, 0xb4, 0x0c, 0x39, 0xc3, 0x91 }
@@ -123,6 +126,7 @@ typedef struct DvmEncoder {
     UINT32                            mean_bitrate;
     UINT32                            rate_control_mode;
     UINT32                            quality;
+    UINT32                            max_refs;
     UINT32                            gop_size;
     UINT32                            force_keyframe;
     UINT32                            set_value_count;
@@ -425,6 +429,7 @@ static HRESULT encoder_start(DvmEncoder *m)
         UINT32 qp = ((100u - m->quality) * 51u + 50u) / 100u;
         cfg.Flags = (qp + 1u) << VM_ENCODER_CONFIG_QP_SHIFT;
     }
+    cfg.Flags |= (m->max_refs - 1u) << VM_ENCODER_CONFIG_LTR_SHIFT;
     if (opened.DriverVersion >= 0x00010028u)
         cfg.Colorimetry = colorimetry;
     if (!vm_encoder_configure(session,&cfg)) { HRESULT hr=hr_from_vm_error();dvm_logf("encoder CONFIG failed: %ux%u hr=%08lX",width,height,(unsigned long)hr); vm_close(session); return hr; }
@@ -1281,7 +1286,8 @@ static HRESULT STDMETHODCALLTYPE evt_QueueEvent(IMFMediaEventGenerator *This,
 
 static int codec_api_supported(REFGUID api)
 {
-    return IsEqualGUID(api, &k_codec_mean_bitrate) ||
+    return (DVM_MFT_CODEC == VM_OPEN_CODEC_H264 && IsEqualGUID(api, &k_codec_max_refs)) ||
+           IsEqualGUID(api, &k_codec_mean_bitrate) ||
            IsEqualGUID(api, &k_codec_rate_control_mode) ||
            IsEqualGUID(api, &k_codec_quality) ||
            IsEqualGUID(api, &k_codec_gop_size) ||
@@ -1292,6 +1298,7 @@ static const char *codec_api_name(REFGUID api)
 {
     if (IsEqualGUID(api, &k_codec_mean_bitrate))
         return "AVEncCommonMeanBitRate";
+    if (IsEqualGUID(api, &k_codec_max_refs)) return "AVEncVideoMaxNumRefFrame";
     if (IsEqualGUID(api, &k_codec_rate_control_mode))
         return "AVEncCommonRateControlMode";
     if (IsEqualGUID(api, &k_codec_quality))
@@ -1346,6 +1353,13 @@ static HRESULT STDMETHODCALLTYPE codec_GetParameterRange(ICodecAPI *This,
 {
     (void)This;
     (void)Api;
+    if (Api && DVM_MFT_CODEC == VM_OPEN_CODEC_H264 && IsEqualGUID(Api, &k_codec_max_refs)) {
+        if (!ValueMin || !ValueMax || !SteppingDelta) return E_POINTER;
+        V_VT(ValueMin) = V_VT(ValueMax) = V_VT(SteppingDelta) = VT_UI4;
+        V_UI4(ValueMin) = V_UI4(SteppingDelta) = 1;
+        V_UI4(ValueMax) = 3;
+        return S_OK;
+    }
     (void)ValueMin;
     (void)ValueMax;
     (void)SteppingDelta;
@@ -1384,6 +1398,7 @@ static HRESULT STDMETHODCALLTYPE codec_GetDefaultValue(ICodecAPI *This,
         V_UI4(Value) = 2u;        /* eAVEncCommonRateControlMode_UnconstrainedVBR */
     else if (IsEqualGUID(Api, &k_codec_quality))
         V_UI4(Value) = 50u;
+    else if (IsEqualGUID(Api, &k_codec_max_refs)) V_UI4(Value) = 1;
     else if (IsEqualGUID(Api, &k_codec_gop_size))
         V_UI4(Value) = 30u;
     else
@@ -1408,6 +1423,7 @@ static HRESULT STDMETHODCALLTYPE codec_GetValue(ICodecAPI *This, const GUID *Api
         V_UI4(Value) = m->rate_control_mode;
     else if (IsEqualGUID(Api, &k_codec_quality))
         V_UI4(Value) = m->quality;
+    else if (IsEqualGUID(Api, &k_codec_max_refs)) V_UI4(Value) = m->max_refs;
     else if (IsEqualGUID(Api, &k_codec_gop_size))
         V_UI4(Value) = m->gop_size;
     else
@@ -1435,6 +1451,7 @@ static HRESULT STDMETHODCALLTYPE codec_SetValue(ICodecAPI *This, const GUID *Api
     else
         return E_INVALIDARG;
     if(IsEqualGUID(Api,&k_codec_rate_control_mode)&&v!=0u&&v!=2u&&v!=3u)return E_NOTIMPL;
+    if (IsEqualGUID(Api,&k_codec_max_refs) && (v < 1 || v > 3)) return E_INVALIDARG;
     if(IsEqualGUID(Api,&k_codec_quality)&&v>100u)return E_INVALIDARG;
     if((IsEqualGUID(Api,&k_codec_mean_bitrate)||IsEqualGUID(Api,&k_codec_gop_size))&&(!v||v>INT32_MAX))return E_INVALIDARG;
     EnterCriticalSection(&m->api_lock);
@@ -1459,6 +1476,8 @@ static HRESULT STDMETHODCALLTYPE codec_SetValue(ICodecAPI *This, const GUID *Api
         m->rate_control_mode = v;
     } else if (IsEqualGUID(Api, &k_codec_quality)) {
         m->quality = v;
+    } else if (IsEqualGUID(Api, &k_codec_max_refs)) {
+        m->max_refs = v;
     } else if (IsEqualGUID(Api, &k_codec_gop_size)) {
         m->gop_size = v;
     } else {
@@ -1499,6 +1518,7 @@ static HRESULT STDMETHODCALLTYPE codec_SetAllDefaults(ICodecAPI *This)
     m->mean_bitrate = 8000000u;
     m->rate_control_mode = 2u;
     m->quality = 50u;
+    m->max_refs = 1;
     m->gop_size = 30u;
     m->force_keyframe = 0u;
     LeaveCriticalSection(&m->lock);
@@ -1731,6 +1751,7 @@ HRESULT dvm_mft_create_instance(REFIID riid, void **ppv)
     m->mean_bitrate = 8000000u;
     m->rate_control_mode = 2u;
     m->quality = 50u;
+    m->max_refs = 1;
     m->gop_size = 30u;
     InitializeCriticalSection(&m->api_lock);
     InitializeCriticalSection(&m->io_lock);
