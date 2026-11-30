@@ -994,13 +994,63 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessMessage_impl(IMFTransform *This,
     }
 }
 
+/* A 2D NV12 surface can have a zero IMFMediaBuffer current length. Its
+ * contiguous representation has tightly packed rows regardless of pitch. */
+static HRESULT copy_nv12_input(IMFMediaBuffer *buffer, BYTE *dst, DWORD total,
+                               DWORD w, DWORD h, DWORD src_stride,
+                               DWORD y_stride, DWORD uv_stride, DWORD uv_offset)
+{
+    IMF2DBuffer *surface = NULL;
+    BYTE *src = NULL;
+    DWORD length = 0;
+    HRESULT hr;
+
+    if (SUCCEEDED(IMFMediaBuffer_QueryInterface(buffer, &IID_IMF2DBuffer,
+                                                (void **)&surface))) {
+        hr = IMF2DBuffer_GetContiguousLength(surface, &length);
+        if (SUCCEEDED(hr) && length != (uint64_t)w * (h + h / 2))
+            hr = MF_E_INVALIDMEDIATYPE;
+        if (SUCCEEDED(hr) && y_stride == w && uv_stride == w && uv_offset == w * h) {
+            hr = IMF2DBuffer_ContiguousCopyTo(surface, dst, total);
+            IMF2DBuffer_Release(surface);
+            return hr;
+        }
+        if (SUCCEEDED(hr)) {
+            src = HeapAlloc(GetProcessHeap(), 0, length);
+            hr = src ? IMF2DBuffer_ContiguousCopyTo(surface, src, length) : E_OUTOFMEMORY;
+        }
+        IMF2DBuffer_Release(surface);
+        if (FAILED(hr)) {
+            if (src) HeapFree(GetProcessHeap(), 0, src);
+            return hr;
+        }
+        src_stride = w;
+    } else {
+        hr = IMFMediaBuffer_Lock(buffer, &src, NULL, &length);
+        if (FAILED(hr)) return hr;
+        if (length < (uint64_t)src_stride * (h + h / 2)) {
+            IMFMediaBuffer_Unlock(buffer);
+            return MF_E_BUFFERTOOSMALL;
+        }
+    }
+
+    memset(dst, 16, uv_offset);
+    memset(dst + uv_offset, 128, total - uv_offset);
+    for (DWORD row = 0; row < h; ++row)
+        memcpy(dst + (size_t)row * y_stride, src + (size_t)row * src_stride, w);
+    const BYTE *chroma = src + (size_t)h * src_stride;
+    for (DWORD row = 0; row < h / 2; ++row)
+        memcpy(dst + uv_offset + (size_t)row * uv_stride, chroma + (size_t)row * src_stride, w);
+    if (surface) HeapFree(GetProcessHeap(), 0, src);
+    else IMFMediaBuffer_Unlock(buffer);
+    return S_OK;
+}
+
 static HRESULT STDMETHODCALLTYPE enc_ProcessInput_impl(IMFTransform *This, DWORD id,
                                                   IMFSample *sample, DWORD flags)
 {
     DvmEncoder *m=(DvmEncoder *)This;
     IMFMediaBuffer *buffer=NULL;
-    BYTE *src=NULL;
-    DWORD max_length=0,current=0;
     uint8_t *nv12=NULL;
     uint32_t w,h,src_stride,y_stride,uv_stride,uv_offset,total,buffer_id;
     uint64_t tag=0;
@@ -1036,15 +1086,10 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessInput_impl(IMFTransform *This, DWORD
     if((uint64_t)uv_offset+(uint64_t)uv_stride*(h/2u)>UINT32_MAX){hr=MF_E_INVALIDMEDIATYPE;goto fail_slot;}
     total=uv_offset+uv_stride*(h/2u);
     if(FAILED(IMFSample_ConvertToContiguousBuffer(sample,&buffer))) {hr=E_FAIL;goto fail_slot;}
-    hr=IMFMediaBuffer_Lock(buffer,&src,&max_length,&current);
-    if(FAILED(hr)){IMFMediaBuffer_Release(buffer);goto fail_slot;}
-    if(current<(uint64_t)src_stride*h+(uint64_t)src_stride*(h/2u)){IMFMediaBuffer_Unlock(buffer);IMFMediaBuffer_Release(buffer);hr=MF_E_BUFFERTOOSMALL;goto fail_slot;}
     nv12=(uint8_t *)HeapAlloc(GetProcessHeap(),0,total);
-    if(!nv12){IMFMediaBuffer_Unlock(buffer);IMFMediaBuffer_Release(buffer);hr=E_OUTOFMEMORY;goto fail_slot;}
-    memset(nv12,0,total);
-    { uint32_t y; for(y=0;y<h;++y){memcpy(nv12+(size_t)y*y_stride,src+(size_t)y*src_stride,w);if(y_stride>w)memset(nv12+(size_t)y*y_stride+w,16,y_stride-w);} }
-    { uint32_t y; const uint8_t *src_uv=src+(size_t)src_stride*h; for(y=0;y<h/2u;++y){memcpy(nv12+uv_offset+(size_t)y*uv_stride,src_uv+(size_t)y*src_stride,w);if(uv_stride>w)memset(nv12+uv_offset+(size_t)y*uv_stride+w,128,uv_stride-w);} }
-    IMFMediaBuffer_Unlock(buffer);IMFMediaBuffer_Release(buffer);
+    hr=nv12 ? copy_nv12_input(buffer,nv12,total,w,h,src_stride,y_stride,uv_stride,uv_offset) : E_OUTOFMEMORY;
+    IMFMediaBuffer_Release(buffer);
+    if(FAILED(hr)){if(nv12)HeapFree(GetProcessHeap(),0,nv12);goto fail_slot;}
     /* Host tags are also MediaCodec presentation times: advance by duration,
      * not 1us per frame. Keep 100ns accumulated duration to avoid NTSC drift;
      * each transmitted tag is unique and microsecond aligned. Original signed
