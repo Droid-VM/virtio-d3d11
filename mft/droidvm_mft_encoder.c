@@ -31,6 +31,9 @@ static const GUID k_codec_gop_size = {
     0x95f31b26, 0x95a4, 0x41aa,
     { 0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1 }
 };
+static const GUID k_codec_mark_ltr = {
+    0xe42f4748, 0xa06d, 0x4ef9, {0x8c,0xea,0x3d,0x05,0xfd,0xe3,0xbd,0x3b}
+};
 static const GUID k_codec_max_refs = {
     0x964829ed, 0x94f9, 0x43b4, { 0xb7,0x4d,0xef,0x40,0x94,0x4b,0x69,0xa0 }
 };
@@ -127,6 +130,7 @@ typedef struct DvmEncoder {
     UINT32                            rate_control_mode;
     UINT32                            quality;
     UINT32                            max_refs;
+    UINT32                            pending_ltr; /* slot + 1, zero when idle */
     UINT32                            gop_size;
     UINT32                            force_keyframe;
     UINT32                            set_value_count;
@@ -950,7 +954,7 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessMessage_impl(IMFTransform *This,
         if (post) post_event(m,METransformNeedInput,S_OK);
         return S_OK;
     case MFT_MESSAGE_NOTIFY_END_STREAMING:
-        EnterCriticalSection(&m->lock); m->streaming=0; m->need_input_posted=0; LeaveCriticalSection(&m->lock);
+        EnterCriticalSection(&m->lock); m->pending_ltr=0;m->streaming=0; m->need_input_posted=0; LeaveCriticalSection(&m->lock);
         encoder_stop(m);
         return S_OK;
     case MFT_MESSAGE_COMMAND_FLUSH:
@@ -960,7 +964,7 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessMessage_impl(IMFTransform *This,
             IMFMediaEvent *event=NULL;
             EnterCriticalSection(&m->lock);
             resume=m->streaming;old_token=m->encoder_config.SessionToken;
-            m->streaming=0;m->need_input_posted=0;
+            m->pending_ltr=0;m->streaming=0;m->need_input_posted=0;
             LeaveCriticalSection(&m->lock);
             /* api_lock excludes every public input/output/lifecycle operation.
              * Joining the worker before discarding output is the epoch barrier. */
@@ -1122,13 +1126,15 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessInput_impl(IMFTransform *This, DWORD
     if(!tag){HeapFree(GetProcessHeap(),0,nv12);hr=E_UNEXPECTED;goto fail_slot;}
     memset(&in,0,sizeof(in));in.Version=VM_ENCODER_ABI_VERSION;in.Size=sizeof(in);in.SessionToken=m->encoder_config.SessionToken;
     in.BufferId=buffer_id;in.DataSize=total;in.Timestamp=tag;
-    EnterCriticalSection(&m->lock);in.Flags=m->force_keyframe?VM_ENCODER_INPUT_FORCE_KEYFRAME:0;LeaveCriticalSection(&m->lock);in.YOffset=0;in.UVOffset=uv_offset;in.YStride=y_stride;in.UVStride=uv_stride;
+    EnterCriticalSection(&m->lock);in.Flags=m->force_keyframe?VM_ENCODER_INPUT_FORCE_KEYFRAME:0;
+    in.Flags |= m->pending_ltr << VM_ENCODER_INPUT_LTR_SHIFT;
+    LeaveCriticalSection(&m->lock);in.YOffset=0;in.UVOffset=uv_offset;in.YStride=y_stride;in.UVStride=uv_stride;
     EnterCriticalSection(&m->io_lock);
     {int ok=vm_encoder_queue_input(m->session,&in,nv12,total);hr=ok?S_OK:hr_from_vm_error();}
     LeaveCriticalSection(&m->io_lock);
     if(FAILED(hr)){HeapFree(GetProcessHeap(),0,nv12);goto fail_slot;}
     HeapFree(GetProcessHeap(),0,nv12);
-    EnterCriticalSection(&m->lock);if(in.Flags&VM_ENCODER_INPUT_FORCE_KEYFRAME)m->force_keyframe=0;m->frames_in++;if(m->inflight+m->packet_count<DVM_MAX_INFLIGHT&&!m->need_input_posted&&!m->draining){m->need_input_posted=1;post=1;}LeaveCriticalSection(&m->lock);
+    EnterCriticalSection(&m->lock);m->pending_ltr=0;if(in.Flags&VM_ENCODER_INPUT_FORCE_KEYFRAME)m->force_keyframe=0;m->frames_in++;if(m->inflight+m->packet_count<DVM_MAX_INFLIGHT&&!m->need_input_posted&&!m->draining){m->need_input_posted=1;post=1;}LeaveCriticalSection(&m->lock);
     if(m->wake_event)SetEvent(m->wake_event);if(post)post_event(m,METransformNeedInput,S_OK);
     return S_OK;
 fail_slot:
@@ -1286,7 +1292,7 @@ static HRESULT STDMETHODCALLTYPE evt_QueueEvent(IMFMediaEventGenerator *This,
 
 static int codec_api_supported(REFGUID api)
 {
-    return (DVM_MFT_CODEC == VM_OPEN_CODEC_H264 && IsEqualGUID(api, &k_codec_max_refs)) ||
+    return (DVM_MFT_CODEC == VM_OPEN_CODEC_H264 && (IsEqualGUID(api, &k_codec_max_refs) || IsEqualGUID(api, &k_codec_mark_ltr))) ||
            IsEqualGUID(api, &k_codec_mean_bitrate) ||
            IsEqualGUID(api, &k_codec_rate_control_mode) ||
            IsEqualGUID(api, &k_codec_quality) ||
@@ -1298,6 +1304,7 @@ static const char *codec_api_name(REFGUID api)
 {
     if (IsEqualGUID(api, &k_codec_mean_bitrate))
         return "AVEncCommonMeanBitRate";
+    if (IsEqualGUID(api, &k_codec_mark_ltr)) return "AVEncVideoMarkLTRFrame";
     if (IsEqualGUID(api, &k_codec_max_refs)) return "AVEncVideoMaxNumRefFrame";
     if (IsEqualGUID(api, &k_codec_rate_control_mode))
         return "AVEncCommonRateControlMode";
@@ -1340,7 +1347,7 @@ static HRESULT STDMETHODCALLTYPE codec_IsModifiable(ICodecAPI *This, const GUID 
     int modifiable;
     if (Api == NULL)return E_POINTER;
     EnterCriticalSection(&m->api_lock);
-    modifiable=codec_api_supported(Api)&&(!m->session||IsEqualGUID(Api,&k_codec_force_keyframe)||IsEqualGUID(Api,&k_codec_mean_bitrate));
+    modifiable=codec_api_supported(Api)&&(!m->session||IsEqualGUID(Api,&k_codec_mark_ltr)||IsEqualGUID(Api,&k_codec_force_keyframe)||IsEqualGUID(Api,&k_codec_mean_bitrate));
     LeaveCriticalSection(&m->api_lock);
     return modifiable?S_OK:S_FALSE;
 }
@@ -1424,6 +1431,7 @@ static HRESULT STDMETHODCALLTYPE codec_GetValue(ICodecAPI *This, const GUID *Api
     else if (IsEqualGUID(Api, &k_codec_quality))
         V_UI4(Value) = m->quality;
     else if (IsEqualGUID(Api, &k_codec_max_refs)) V_UI4(Value) = m->max_refs;
+    else if (IsEqualGUID(Api, &k_codec_mark_ltr)) V_UI4(Value) = m->pending_ltr ? m->pending_ltr - 1u : 0u;
     else if (IsEqualGUID(Api, &k_codec_gop_size))
         V_UI4(Value) = m->gop_size;
     else
@@ -1464,7 +1472,7 @@ static HRESULT STDMETHODCALLTYPE codec_SetValue(ICodecAPI *This, const GUID *Api
         {int ok=vm_encoder_set_bitrate(m->session,v);hr=ok?S_OK:hr_from_vm_error();}
         LeaveCriticalSection(&m->io_lock);
         if(FAILED(hr)){LeaveCriticalSection(&m->api_lock);return hr;}
-    }else if(m->session&&!IsEqualGUID(Api,&k_codec_force_keyframe)){
+    }else if(m->session&&!IsEqualGUID(Api,&k_codec_mark_ltr)&&!IsEqualGUID(Api,&k_codec_force_keyframe)){
         LeaveCriticalSection(&m->api_lock);return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
     }
     EnterCriticalSection(&m->lock);
@@ -1478,6 +1486,14 @@ static HRESULT STDMETHODCALLTYPE codec_SetValue(ICodecAPI *This, const GUID *Api
         m->quality = v;
     } else if (IsEqualGUID(Api, &k_codec_max_refs)) {
         m->max_refs = v;
+        m->pending_ltr = 0;
+    } else if (IsEqualGUID(Api, &k_codec_mark_ltr)) {
+        if (v >= m->max_refs - 1u || m->draining) {
+            LeaveCriticalSection(&m->lock);
+            LeaveCriticalSection(&m->api_lock);
+            return E_INVALIDARG;
+        }
+        m->pending_ltr = v + 1u;
     } else if (IsEqualGUID(Api, &k_codec_gop_size)) {
         m->gop_size = v;
     } else {
@@ -1519,6 +1535,7 @@ static HRESULT STDMETHODCALLTYPE codec_SetAllDefaults(ICodecAPI *This)
     m->rate_control_mode = 2u;
     m->quality = 50u;
     m->max_refs = 1;
+    m->pending_ltr = 0;
     m->gop_size = 30u;
     m->force_keyframe = 0u;
     LeaveCriticalSection(&m->lock);
@@ -1752,6 +1769,7 @@ HRESULT dvm_mft_create_instance(REFIID riid, void **ppv)
     m->rate_control_mode = 2u;
     m->quality = 50u;
     m->max_refs = 1;
+    m->pending_ltr = 0;
     m->gop_size = 30u;
     InitializeCriticalSection(&m->api_lock);
     InitializeCriticalSection(&m->io_lock);
