@@ -526,11 +526,10 @@ static HRESULT STDMETHODCALLTYPE enc_GetOutputStreamInfo(IMFTransform *This, DWO
         return E_POINTER;
 
     memset(info, 0, sizeof(*info));
-    /* H.264 access units are variable sized and the client owns the output
-     * samples, which is the normal shape for an encoder MFT. */
+    /* Each compressed access unit can use a buffer sized to that packet. */
     info->dwFlags = MFT_OUTPUT_STREAM_WHOLE_SAMPLES |
-                    MFT_OUTPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER;
-    info->cbSize = DVM_PACKET_CAP;
+                    MFT_OUTPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER |
+                    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES;
     return S_OK;
 }
 
@@ -1098,13 +1097,21 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessOutput_impl(IMFTransform *This, DWOR
     if(count!=1||!buffers)return E_INVALIDARG;
     if(buffers[0].dwStreamID!=0)return MF_E_INVALIDSTREAMNUMBER;
     sample=buffers[0].pSample;
-    if(!sample)return E_POINTER;
     EnterCriticalSection(&m->lock);
     node=m->packet_head;
     if(node){m->packet_head=node->next;if(!m->packet_head)m->packet_tail=NULL;if(m->packet_count)--m->packet_count;++m->active_outputs;}
     hr=m->fatal;
     LeaveCriticalSection(&m->lock);
     if(!node)return FAILED(hr)?hr:MF_E_TRANSFORM_NEED_MORE_INPUT;
+    if (!sample) {
+        hr = MFCreateSample(&sample);
+        if (FAILED(hr)) goto requeue;
+        hr = MFCreateMemoryBuffer(node->size, &buffer);
+        if (FAILED(hr)) goto requeue;
+        hr = IMFSample_AddBuffer(sample, buffer);
+        IMFMediaBuffer_Release(buffer);
+        if (FAILED(hr)) goto requeue;
+    }
     hr=IMFSample_ConvertToContiguousBuffer(sample,&buffer);
     if(FAILED(hr))goto requeue;
     hr=IMFMediaBuffer_Lock(buffer,&dst,&max_len,&current);
@@ -1123,6 +1130,7 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessOutput_impl(IMFTransform *This, DWOR
     (void)IMFAttributes_SetUINT32((IMFAttributes *)sample,&MFSampleExtension_CleanPoint,
         (node->flags&VM_ENCODER_PACKET_FLAG_KEYFRAME)?1u:0u);
     buffers[0].dwStatus=0;
+    buffers[0].pSample=sample;
     {
         int complete;
         HeapFree(GetProcessHeap(),0,node);
@@ -1137,6 +1145,7 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessOutput_impl(IMFTransform *This, DWOR
     }
     return S_OK;
 requeue:
+    if (!buffers[0].pSample && sample) IMFSample_Release(sample);
     EnterCriticalSection(&m->lock);node->next=m->packet_head;m->packet_head=node;if(!m->packet_tail)m->packet_tail=node;++m->packet_count;--m->active_outputs;LeaveCriticalSection(&m->lock);
     if(m->wake_event)SetEvent(m->wake_event);
     return hr;
