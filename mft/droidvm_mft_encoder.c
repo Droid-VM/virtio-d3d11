@@ -1062,9 +1062,11 @@ static HRESULT copy_nv12_input(IMFMediaBuffer *buffer, BYTE *dst, DWORD total,
         }
         src_stride = w;
     } else {
-        hr = IMFMediaBuffer_Lock(buffer, &src, NULL, &length);
+        DWORD capacity = 0;
+        hr = IMFMediaBuffer_Lock(buffer, &src, &capacity, &length);
         if (FAILED(hr)) return hr;
         if (length < (uint64_t)src_stride * (h + h / 2)) {
+            dvm_logf("short NV12 buffer length=%lu capacity=%lu stride=%lu height=%lu",length,capacity,src_stride,h);
             IMFMediaBuffer_Unlock(buffer);
             return MF_E_BUFFERTOOSMALL;
         }
@@ -1125,7 +1127,19 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessInput_impl(IMFTransform *This, DWORD
     nv12=(uint8_t *)HeapAlloc(GetProcessHeap(),0,total);
     hr=nv12 ? copy_nv12_input(buffer,nv12,total,w,h,src_stride,y_stride,uv_stride,uv_offset) : E_OUTOFMEMORY;
     IMFMediaBuffer_Release(buffer);
-    if(FAILED(hr)){if(nv12)HeapFree(GetProcessHeap(),0,nv12);goto fail_slot;}
+    if (FAILED(hr)) {
+        if (nv12) HeapFree(GetProcessHeap(),0,nv12);
+        if (hr == MF_E_BUFFERTOOSMALL) {
+            /* No frame reached the host. Leave the outstanding input request
+             * available so the caller can retry with a complete sample. */
+            EnterCriticalSection(&m->lock);
+            --m->inflight;
+            m->need_input_posted = 1;
+            LeaveCriticalSection(&m->lock);
+            return hr;
+        }
+        goto fail_slot;
+    }
     /* Host tags are also MediaCodec presentation times: advance by duration,
      * not 1us per frame. Keep 100ns accumulated duration to avoid NTSC drift;
      * each transmitted tag is unique and microsecond aligned. Original signed
