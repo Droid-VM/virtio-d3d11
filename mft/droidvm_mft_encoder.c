@@ -146,6 +146,59 @@ typedef struct DvmEncoder {
 /* Helpers                                                                    */
 /* ------------------------------------------------------------------------- */
 
+static const GUID k_nalu_length_set =
+    {0xa7911d53,0x12a4,0x4965,{0xae,0x70,0x6e,0xad,0xd6,0xff,0x05,0x51}};
+static const GUID k_nalu_lengths =
+    {0x19124e7c,0xad4b,0x465f,{0xbb,0x18,0x20,0x18,0x62,0x87,0xb6,0xaf}};
+
+/* Each length includes the Annex B prefix, so their sum covers the sample. */
+static HRESULT set_hevc_nalu_lengths(IMFSample *sample, const BYTE *data, DWORD size)
+{
+    DWORD local[32], *lengths = local;
+    DWORD count = 0, capacity = 32, start = 0;
+    unsigned zeros = 0;
+    HRESULT hr = MF_E_INVALID_STREAM_DATA;
+    for (DWORD i = 0; i < size; ++i) {
+        if (data[i] == 0) {
+            ++zeros;
+            continue;
+        }
+        if (data[i] == 1 && zeros >= 2) {
+            DWORD next = i - (zeros >= 3 ? 3 : 2);
+            if (count == capacity) {
+                DWORD *larger = HeapAlloc(GetProcessHeap(), 0, 2 * capacity * sizeof(*larger));
+                if (!larger) { hr = E_OUTOFMEMORY; goto done; }
+                memcpy(larger, lengths, count * sizeof(*lengths));
+                if (lengths != local) HeapFree(GetProcessHeap(), 0, lengths);
+                lengths = larger;
+                capacity *= 2;
+            }
+            if (count) {
+                lengths[count - 1] = next - start;
+                start = next;
+            }
+            ++count;
+        }
+        zeros = 0;
+    }
+    if (count) {
+        lengths[count - 1] = size - start;
+        hr = IMFSample_SetBlob(sample, &k_nalu_lengths, (const BYTE *)lengths,
+                               count * sizeof(*lengths));
+        if (SUCCEEDED(hr))
+            hr = IMFSample_SetUINT32(sample, &k_nalu_length_set, 1);
+    }
+done:
+    if (lengths != local) HeapFree(GetProcessHeap(), 0, lengths);
+    return hr;
+}
+
+static int prefer_output_event(const DvmEncoder *m)
+{
+    return m->max_refs > 1 ||
+           (DVM_MFT_CODEC == VM_OPEN_CODEC_HEVC && m->rate_control_mode == 3u);
+}
+
 static void post_event(DvmEncoder *m, MediaEventType type, HRESULT hr)
 {
     if (m->events && type == METransformNeedInput) {
@@ -264,7 +317,7 @@ static DWORD WINAPI encoder_worker(void *arg)
                     /* Prefer HaveOutput for reference-controlled encoding. A
                      * buffering codec still gets another input after 250 ms. */
                     EnterCriticalSection(&m->lock);
-                    post = m->max_refs > 1 && m->streaming && !m->draining &&
+                    post = prefer_output_event(m) && m->streaming && !m->draining &&
                            !m->worker_stop && !m->need_input_posted && m->inflight &&
                            m->inflight + m->packet_count < DVM_MAX_INFLIGHT &&
                            GetTickCount64() - m->input_tick >= 250;
@@ -848,6 +901,10 @@ static HRESULT STDMETHODCALLTYPE enc_SetOutputType_impl(IMFTransform *This, DWOR
     hr = copy_media_type(&m->out_type, type);
     if (FAILED(hr))
         return hr;
+    if (DVM_MFT_CODEC == VM_OPEN_CODEC_HEVC) {
+        hr = IMFMediaType_SetUINT32(m->out_type, &k_nalu_length_set, 1);
+        if (FAILED(hr)) return hr;
+    }
     EnterCriticalSection(&m->lock);
     if (w != 0 && h != 0) {
         m->width = w;
@@ -1164,7 +1221,7 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessInput_impl(IMFTransform *This, DWORD
     LeaveCriticalSection(&m->io_lock);
     if(FAILED(hr)){HeapFree(GetProcessHeap(),0,nv12);goto fail_slot;}
     HeapFree(GetProcessHeap(),0,nv12);
-    EnterCriticalSection(&m->lock);m->pending_ltr=0;if(in.Flags&VM_ENCODER_INPUT_FORCE_KEYFRAME)m->force_keyframe=0;m->frames_in++;m->input_tick=GetTickCount64();if(m->max_refs==1 && m->inflight+m->packet_count<DVM_MAX_INFLIGHT&&!m->need_input_posted&&!m->draining){m->need_input_posted=1;post=1;}LeaveCriticalSection(&m->lock);
+    EnterCriticalSection(&m->lock);m->pending_ltr=0;if(in.Flags&VM_ENCODER_INPUT_FORCE_KEYFRAME)m->force_keyframe=0;m->frames_in++;m->input_tick=GetTickCount64();if(!prefer_output_event(m) && m->inflight+m->packet_count<DVM_MAX_INFLIGHT&&!m->need_input_posted&&!m->draining){m->need_input_posted=1;post=1;}LeaveCriticalSection(&m->lock);
     if(m->wake_event)SetEvent(m->wake_event);if(post)post_event(m,METransformNeedInput,S_OK);
     return S_OK;
 fail_slot:
@@ -1221,6 +1278,10 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessOutput_impl(IMFTransform *This, DWOR
     if(FAILED(hr))goto requeue;
     hr=IMFSample_SetSampleDuration(sample,node->duration);
     if(FAILED(hr))goto requeue;
+    if (DVM_MFT_CODEC == VM_OPEN_CODEC_HEVC) {
+        hr = set_hevc_nalu_lengths(sample, node->data, node->size);
+        if (FAILED(hr)) goto requeue;
+    }
     dvm_logf("encoded output bytes=%u pts=%lld duration=%lld",node->size,(long long)node->time,(long long)node->duration);
     (void)IMFAttributes_SetUINT32((IMFAttributes *)sample,&MFSampleExtension_CleanPoint,
         (node->flags&VM_ENCODER_PACKET_FLAG_KEYFRAME)?1u:0u);
