@@ -384,18 +384,20 @@ static DWORD WINAPI encoder_worker(void *arg)
                 }
                 stop = m->worker_stop;
                 error=m->fatal;
+                /* Claim the input request before HaveOutput becomes visible.
+                 * Otherwise the client can consume this output, take the
+                 * NeedInput posted by ProcessOutput and submit its input
+                 * before this check runs; a second NeedInput then arrives
+                 * for the same request and RDP fails the graphics pipeline. */
+                post = !stop && SUCCEEDED((HRESULT)error) && m->streaming &&
+                       !m->draining && !m->need_input_posted &&
+                       m->inflight + m->packet_count < DVM_MAX_INFLIGHT;
+                if (post) m->need_input_posted = 1;
                 LeaveCriticalSection(&m->lock);
                 HeapFree(GetProcessHeap(), 0, bytes);
                 post_event(m, METransformHaveOutput, S_OK);
                 if(FAILED((HRESULT)error)){post_event(m,MEError,(HRESULT)error);break;}
-                if (!stop) {
-                    EnterCriticalSection(&m->lock);
-                    post = m->streaming && !m->draining && !m->need_input_posted &&
-                           m->inflight + m->packet_count < DVM_MAX_INFLIGHT;
-                    if (post) m->need_input_posted = 1;
-                    LeaveCriticalSection(&m->lock);
-                    if (post) post_event(m, METransformNeedInput, S_OK);
-                }
+                if (post) post_event(m, METransformNeedInput, S_OK);
             } else {
                 HeapFree(GetProcessHeap(), 0, bytes);
             }
