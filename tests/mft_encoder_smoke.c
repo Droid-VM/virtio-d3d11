@@ -38,6 +38,19 @@ typedef HRESULT (WINAPI *GetClassObjectFn)(REFCLSID,REFIID,void **);
 #define PACK(a,b) (((UINT64)(a)<<32)|(b))
 #define CHECK(call) do { hr=(call); if(FAILED(hr)){fprintf(stderr,"%s: 0x%08lX\n",#call,(unsigned long)hr);goto done;} } while(0)
 
+static HRESULT start_stream(IMFTransform *mft, IMFMediaEventGenerator *events)
+{
+    IMFMediaEvent *event = NULL;
+    HRESULT hr = IMFMediaEventGenerator_GetEvent(events, MF_EVENT_FLAG_NO_WAIT, &event);
+    if (event)
+        IMFMediaEvent_Release(event);
+    if (hr != MF_E_NO_EVENTS_AVAILABLE) {
+        fprintf(stderr, "unexpected event before START_OF_STREAM: %08lX\n", (unsigned long)hr);
+        return E_UNEXPECTED;
+    }
+    return IMFTransform_ProcessMessage(mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+}
+
 /* All times are native MF 100ns ticks. Never round through microseconds. */
 static LONGLONG frame_time(unsigned index,int timing_mode)
 {
@@ -234,6 +247,7 @@ int wmain(int argc,wchar_t **argv)
     CHECK(IMFTransform_SetInputType(mft,0,input,0));
     CHECK(IMFTransform_SetOutputType(mft,0,output,0));
     CHECK(IMFTransform_ProcessMessage(mft,MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0));streaming=1;
+    CHECK(start_stream(mft, events));
     stream=fopen("mft-smoke.h264","wb");meta=fopen("mft-smoke.csv","w");
     if(!stream||!meta){perror("output files");goto done;}
     fprintf(meta,"index,bytes,pts100ns,duration100ns,keyframe\n");
@@ -311,6 +325,7 @@ int wmain(int argc,wchar_t **argv)
         }
         if(flush_test&&!flushed&&submitted==target){
             CHECK(IMFTransform_ProcessMessage(mft,MFT_MESSAGE_COMMAND_FLUSH,0));
+            CHECK(start_stream(mft, events));
             flushed=1;submitted=0;
             printf("FLUSH OK; old output must be discarded\n");continue;
         }

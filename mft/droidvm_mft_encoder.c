@@ -761,7 +761,7 @@ static HRESULT STDMETHODCALLTYPE enc_SetInputType_impl(IMFTransform *This, DWORD
         if (!valid_dimensions(w, h))
             return MF_E_INVALIDMEDIATYPE;
         EnterCriticalSection(&m->lock);
-        if (m->streaming) { LeaveCriticalSection(&m->lock); return MF_E_TRANSFORM_CANNOT_CHANGE_MEDIATYPE_WHILE_PROCESSING; }
+        if (m->session) { LeaveCriticalSection(&m->lock); return MF_E_TRANSFORM_CANNOT_CHANGE_MEDIATYPE_WHILE_PROCESSING; }
         if (m->out_type != NULL) {
             UINT64 out_size = 0;
             if (SUCCEEDED(IMFMediaType_GetUINT64(m->out_type, &MF_MT_FRAME_SIZE, &out_size)) &&
@@ -832,7 +832,7 @@ static HRESULT STDMETHODCALLTYPE enc_SetOutputType_impl(IMFTransform *This, DWOR
         if (!valid_dimensions(w, h))
             return MF_E_INVALIDMEDIATYPE;
         EnterCriticalSection(&m->lock);
-        if (m->streaming) { LeaveCriticalSection(&m->lock); return MF_E_TRANSFORM_CANNOT_CHANGE_MEDIATYPE_WHILE_PROCESSING; }
+        if (m->session) { LeaveCriticalSection(&m->lock); return MF_E_TRANSFORM_CANNOT_CHANGE_MEDIATYPE_WHILE_PROCESSING; }
         if (m->in_type != NULL) {
             UINT64 in_size = 0;
             if (SUCCEEDED(IMFMediaType_GetUINT64(m->in_type, &MF_MT_FRAME_SIZE, &in_size)) &&
@@ -963,13 +963,20 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessMessage_impl(IMFTransform *This,
     (void)param;
     switch (message) {
     case MFT_MESSAGE_NOTIFY_BEGIN_STREAMING:
+        return encoder_start(m);
+    case MFT_MESSAGE_NOTIFY_START_OF_STREAM:
         hr = encoder_start(m);
-        if (FAILED(hr)) { EnterCriticalSection(&m->lock); m->fatal=hr; LeaveCriticalSection(&m->lock); post_event(m,MEError,hr); return hr; }
+        if (FAILED(hr))
+            return hr;
         EnterCriticalSection(&m->lock);
-        m->streaming=1; m->draining=0; m->need_input_posted=0;
-        if (types_ready(m) && m->inflight+m->packet_count<DVM_MAX_INFLIGHT) { m->need_input_posted=1; post=1; }
+        m->streaming = 1;
+        m->draining = 0;
+        post = !m->need_input_posted && m->inflight + m->packet_count < DVM_MAX_INFLIGHT;
+        if (post)
+            m->need_input_posted = 1;
         LeaveCriticalSection(&m->lock);
-        if (post) post_event(m,METransformNeedInput,S_OK);
+        if (post)
+            post_event(m, METransformNeedInput, S_OK);
         return S_OK;
     case MFT_MESSAGE_NOTIFY_END_STREAMING:
         EnterCriticalSection(&m->lock); m->pending_ltr=0;m->streaming=0; m->need_input_posted=0; LeaveCriticalSection(&m->lock);
@@ -977,11 +984,8 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessMessage_impl(IMFTransform *This,
         return S_OK;
     case MFT_MESSAGE_COMMAND_FLUSH:
         {
-            int resume;
-            uint32_t old_token;
             IMFMediaEvent *event=NULL;
             EnterCriticalSection(&m->lock);
-            resume=m->streaming;old_token=m->encoder_config.SessionToken;
             m->pending_ltr=0;m->streaming=0;m->need_input_posted=0;
             LeaveCriticalSection(&m->lock);
             /* api_lock excludes every public input/output/lifecycle operation.
@@ -994,12 +998,6 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessMessage_impl(IMFTransform *This,
             m->draining=0;m->drain_requested=0;m->drain_done=0;
             m->drain_complete_posted=0;m->active_outputs=0;m->fatal=S_OK;
             LeaveCriticalSection(&m->lock);
-            if(!resume)return S_OK;
-            hr=encoder_start(m);
-            if(FAILED(hr)){EnterCriticalSection(&m->lock);m->fatal=hr;LeaveCriticalSection(&m->lock);return hr;}
-            if(m->encoder_config.SessionToken==old_token){encoder_stop(m);return E_UNEXPECTED;}
-            EnterCriticalSection(&m->lock);m->streaming=1;m->need_input_posted=1;LeaveCriticalSection(&m->lock);
-            post_event(m,METransformNeedInput,S_OK);
             return S_OK;
         }
     case MFT_MESSAGE_COMMAND_DRAIN:
