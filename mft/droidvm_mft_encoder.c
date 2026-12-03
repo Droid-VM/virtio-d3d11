@@ -60,6 +60,15 @@ static const GUID k_iid_icodecapi = {
 /* Poll under io_lock, then wait outside it: a blocking GET_PACKET can starve
  * ProcessInput on Windows critical sections, which do not guarantee fairness. */
 #define DVM_PACKET_TIMEOUT_MS 0u
+/* Most packets are small: poll with this capacity and retry with
+ * DVM_PACKET_CAP only when the driver reports ERROR_INSUFFICIENT_BUFFER (the
+ * packet stays queued).  GET_PACKET is METHOD_BUFFERED, so every poll makes
+ * the I/O manager allocate a system buffer of the full output size. */
+#define DVM_PACKET_POLL_CAP (256u * 1024u)
+/* Poll interval while a frame is in flight.  Waits go through a
+ * high-resolution timer: a plain 1-2 ms timeout sleeps a whole 15.6 ms
+ * scheduler tick at the default timer resolution. */
+#define DVM_POLL_INTERVAL_100NS (-10000LL)
 
 typedef struct DvmPacket {
     struct DvmPacket *next;
@@ -75,7 +84,28 @@ typedef struct DvmInputTime {
     LONGLONG pts;
     LONGLONG duration;
     int used;
+    LONGLONG queued_qpc; /* PROF: when the frame reached the host queue */
 } DvmInputTime;
+
+/* PROF: per-stage timing, logged every 100 packets when DROIDVM_MFT_LOG is set. */
+typedef struct DvmProf {
+    LONGLONG copy, queue, wait, poll_time;
+    uint32_t frames, packets, polls;
+} DvmProf;
+
+static LONGLONG prof_now(void)
+{
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+
+static double prof_ms(LONGLONG ticks, uint32_t n)
+{
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    return n ? (double)ticks * 1000.0 / (double)f.QuadPart / n : 0.0;
+}
 
 typedef struct DvmEncoder {
     /* COM: three interface vtable pointers; IMFTransform first so the object
@@ -135,6 +165,9 @@ typedef struct DvmEncoder {
     UINT32                            gop_size;
     UINT32                            force_keyframe;
     UINT32                            set_value_count;
+    DvmProf                           prof;
+    uint8_t                          *in_buf;      /* VM_ENCODER_INPUT + NV12, reused per frame */
+    uint32_t                          in_buf_size;
 } DvmEncoder;
 
 #define DVM_ENC_FROM_EVENT(p) \
@@ -278,9 +311,37 @@ static int take_drain_completion(DvmEncoder *m)
     return 0;
 }
 
+static void worker_sleep(DvmEncoder *m, HANDLE timer)
+{
+    if (timer) {
+        LARGE_INTEGER due;
+        HANDLE handles[2];
+        due.QuadPart = DVM_POLL_INTERVAL_100NS;
+        if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
+            handles[0] = m->wake_event;
+            handles[1] = timer;
+            WaitForMultipleObjects(2, handles, FALSE, 100);
+            return;
+        }
+    }
+    WaitForSingleObject(m->wake_event, 2);
+}
+
 static DWORD WINAPI encoder_worker(void *arg)
 {
     DvmEncoder *m = (DvmEncoder *)arg;
+    const uint32_t header = (uint32_t)sizeof(VM_ENCODER_PACKET_INFO);
+    uint8_t *packet_buf = (uint8_t *)HeapAlloc(GetProcessHeap(), 0, header + DVM_PACKET_CAP);
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                          TIMER_ALL_ACCESS);
+    if (packet_buf == NULL) {
+        EnterCriticalSection(&m->lock);
+        m->fatal = E_OUTOFMEMORY;
+        LeaveCriticalSection(&m->lock);
+        post_event(m, MEError, E_OUTOFMEMORY);
+        if (timer) CloseHandle(timer);
+        return 0;
+    }
     for (;;) {
         VM_SESSION *session;
         int stop, can_read, post;
@@ -297,22 +358,24 @@ static DWORD WINAPI encoder_worker(void *arg)
         }
         {
             VM_ENCODER_PACKET_INFO info;
-            uint8_t *bytes = (uint8_t *)HeapAlloc(GetProcessHeap(), 0, DVM_PACKET_CAP);
-            if (bytes == NULL) {
-                EnterCriticalSection(&m->lock);
-                m->fatal = E_OUTOFMEMORY;
-                LeaveCriticalSection(&m->lock);
-                post_event(m, MEError, E_OUTOFMEMORY);
-                break;
-            }
+            uint8_t *bytes = packet_buf + header;
             int ok;
             DWORD error;
+            LONGLONG poll_start=prof_now();
             EnterCriticalSection(&m->io_lock);
-            ok=vm_encoder_get_packet(session,&info,bytes,DVM_PACKET_CAP,DVM_PACKET_TIMEOUT_MS);
+            ok=vm_encoder_get_packet_inplace(session,packet_buf,DVM_PACKET_POLL_CAP,DVM_PACKET_TIMEOUT_MS);
             error=ok?0:vm_last_error();
+            if(!ok&&error==ERROR_INSUFFICIENT_BUFFER){
+                ok=vm_encoder_get_packet_inplace(session,packet_buf,DVM_PACKET_CAP,DVM_PACKET_TIMEOUT_MS);
+                error=ok?0:vm_last_error();
+            }
             LeaveCriticalSection(&m->io_lock);
+            if(ok)memcpy(&info,packet_buf,sizeof(info));
+            EnterCriticalSection(&m->lock);
+            m->prof.polls++;m->prof.poll_time+=prof_now()-poll_start;
+            LeaveCriticalSection(&m->lock);
             if (!ok) {
-                HeapFree(GetProcessHeap(), 0, bytes);
+                
                 if (error == ERROR_SEM_TIMEOUT || error == ERROR_TIMEOUT) {
                     /* Prefer HaveOutput for reference-controlled encoding. A
                      * buffering codec still gets another input after 250 ms. */
@@ -324,7 +387,7 @@ static DWORD WINAPI encoder_worker(void *arg)
                     if (post) m->need_input_posted = 1;
                     LeaveCriticalSection(&m->lock);
                     if (post) post_event(m, METransformNeedInput, S_OK);
-                    WaitForSingleObject(m->wake_event,2);
+                    worker_sleep(m, timer);
                     continue;
                 }
                 EnterCriticalSection(&m->lock);
@@ -338,12 +401,12 @@ static DWORD WINAPI encoder_worker(void *arg)
                 EnterCriticalSection(&m->lock);
                 if(m->inflight!=0){
                     m->fatal=MF_E_INVALID_STREAM_DATA;LeaveCriticalSection(&m->lock);
-                    HeapFree(GetProcessHeap(),0,bytes);post_event(m,MEError,MF_E_INVALID_STREAM_DATA);break;
+                    post_event(m,MEError,MF_E_INVALID_STREAM_DATA);break;
                 }
                 m->drain_done=1;
                 complete=take_drain_completion(m);
                 LeaveCriticalSection(&m->lock);
-                HeapFree(GetProcessHeap(),0,bytes);
+                
                 if(complete)post_event(m,METransformDrainComplete,S_OK);
                 continue;
             }
@@ -351,7 +414,7 @@ static DWORD WINAPI encoder_worker(void *arg)
                 DvmPacket *node = (DvmPacket *)HeapAlloc(GetProcessHeap(), 0,
                                                           sizeof(*node) + info.BytesUsed);
                 if (node == NULL) {
-                    HeapFree(GetProcessHeap(), 0, bytes);
+                    
                     EnterCriticalSection(&m->lock);
                     m->fatal = E_OUTOFMEMORY;
                     LeaveCriticalSection(&m->lock);
@@ -366,11 +429,21 @@ static DWORD WINAPI encoder_worker(void *arg)
                 {unsigned i;for(i=0;i<DVM_MAX_INFLIGHT;++i)if(m->input_times[i].used&&m->input_times[i].tag==info.Timestamp)break;
                  if(i==DVM_MAX_INFLIGHT){
                     m->fatal=MF_E_INVALID_STREAM_DATA;LeaveCriticalSection(&m->lock);
-                    HeapFree(GetProcessHeap(),0,node);HeapFree(GetProcessHeap(),0,bytes);
+                    HeapFree(GetProcessHeap(),0,node);
                     post_event(m,MEError,MF_E_INVALID_STREAM_DATA);break;
                  }
                  node->time=m->input_times[i].pts;node->duration=m->input_times[i].duration;
                  m->input_times[i].used=0;
+                 if(m->input_times[i].queued_qpc){
+                    DvmProf *pf=&m->prof;
+                    pf->wait+=prof_now()-m->input_times[i].queued_qpc;
+                    if(++pf->packets%100u==0u){
+                        dvm_logf("PROF %u packets: copy %.2f ms queue %.2f ms queued->packet %.2f ms polls/packet %.1f poll %.3f ms",
+                                 pf->packets,prof_ms(pf->copy,pf->frames),prof_ms(pf->queue,pf->frames),
+                                 prof_ms(pf->wait,pf->packets),pf->packets?(double)pf->polls/pf->packets:0.0,
+                                 prof_ms(pf->poll_time,pf->polls));
+                    }
+                 }
                 }
                 if (m->packet_tail) m->packet_tail->next = node;
                 else m->packet_head = node;
@@ -394,15 +467,17 @@ static DWORD WINAPI encoder_worker(void *arg)
                        m->inflight + m->packet_count < DVM_MAX_INFLIGHT;
                 if (post) m->need_input_posted = 1;
                 LeaveCriticalSection(&m->lock);
-                HeapFree(GetProcessHeap(), 0, bytes);
+                
                 post_event(m, METransformHaveOutput, S_OK);
                 if(FAILED((HRESULT)error)){post_event(m,MEError,(HRESULT)error);break;}
                 if (post) post_event(m, METransformNeedInput, S_OK);
             } else {
-                HeapFree(GetProcessHeap(), 0, bytes);
+                
             }
         }
     }
+    HeapFree(GetProcessHeap(), 0, packet_buf);
+    if (timer) CloseHandle(timer);
     return 0;
 }
 
@@ -503,7 +578,12 @@ static HRESULT encoder_start(DvmEncoder *m)
     cfg.FrameRateDen=frame_rate ? DVM_LO32(frame_rate) : 1; cfg.Bitrate=bitrate; cfg.GopFrames=gop;
     cfg.Flags=m->rate_control_mode==0u?VM_ENCODER_CONFIG_CBR:0u;
     if (m->rate_control_mode == 3u) {
-        UINT32 qp = ((100u - m->quality) * 51u + 50u) / 100u;
+        /* Match the Microsoft H.264 encoder MFT, which the RDP server falls
+         * back to: at the same AVEncCommonQuality its frames are as large as
+         * ours at QP ~15 (quality 100), ~17 (90), ~20 (70), ~22 (50).  The
+         * old linear 0..51 mapping gave QP 0 for the quality 100 RDP asks
+         * for: 2.7x larger frames and 3x slower hardware encoding. */
+        UINT32 qp = 15u + ((100u - m->quality) * 3u + 10u) / 20u;
         cfg.Flags = (qp + 1u) << VM_ENCODER_CONFIG_QP_SHIFT;
     }
     cfg.Flags |= (m->max_refs - 1u) << VM_ENCODER_CONFIG_LTR_SHIFT;
@@ -1140,13 +1220,22 @@ static HRESULT copy_nv12_input(IMFMediaBuffer *buffer, BYTE *dst, DWORD total,
         }
     }
 
-    memset(dst, 16, uv_offset);
-    memset(dst + uv_offset, 128, total - uv_offset);
+    /* Padding only exists when the host layout is wider/taller than the frame. */
+    if (y_stride != w || uv_stride != w || uv_offset != w * h ||
+        total != uv_offset + uv_stride * (h / 2)) {
+        memset(dst, 16, uv_offset);
+        memset(dst + uv_offset, 128, total - uv_offset);
+    }
+    if (src_stride == w && y_stride == w && uv_stride == w && uv_offset == w * h) {
+        memcpy(dst, src, (size_t)w * h);
+        memcpy(dst + uv_offset, src + (size_t)h * src_stride, (size_t)w * (h / 2));
+    } else {
     for (DWORD row = 0; row < h; ++row)
         memcpy(dst + (size_t)row * y_stride, src + (size_t)row * src_stride, w);
     const BYTE *chroma = src + (size_t)h * src_stride;
     for (DWORD row = 0; row < h / 2; ++row)
         memcpy(dst + uv_offset + (size_t)row * uv_stride, chroma + (size_t)row * src_stride, w);
+    }
     if (surface) HeapFree(GetProcessHeap(), 0, src);
     else IMFMediaBuffer_Unlock(buffer);
     return S_OK;
@@ -1191,12 +1280,20 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessInput_impl(IMFTransform *This, DWORD
     if(src_stride<w){hr=MF_E_INVALIDMEDIATYPE;goto fail_slot;}
     if((uint64_t)uv_offset+(uint64_t)uv_stride*(h/2u)>UINT32_MAX){hr=MF_E_INVALIDMEDIATYPE;goto fail_slot;}
     total=uv_offset+uv_stride*(h/2u);
+    LONGLONG t_copy=prof_now();
     if(FAILED(IMFSample_ConvertToContiguousBuffer(sample,&buffer))) {hr=E_FAIL;goto fail_slot;}
-    nv12=(uint8_t *)HeapAlloc(GetProcessHeap(),0,total);
+    /* One reusable buffer: VM_ENCODER_INPUT header + NV12 payload, sent as is
+     * (no per-frame 5 MB allocations, no second copy behind the header).
+     * Only the input path touches it; the client serialises ProcessInput. */
+    if(m->in_buf_size<sizeof(VM_ENCODER_INPUT)+total){
+        if(m->in_buf)HeapFree(GetProcessHeap(),0,m->in_buf);
+        m->in_buf=(uint8_t *)HeapAlloc(GetProcessHeap(),0,sizeof(VM_ENCODER_INPUT)+total);
+        m->in_buf_size=m->in_buf?(uint32_t)(sizeof(VM_ENCODER_INPUT)+total):0u;
+    }
+    nv12=m->in_buf?m->in_buf+sizeof(VM_ENCODER_INPUT):NULL;
     hr=nv12 ? copy_nv12_input(buffer,nv12,total,w,h,src_stride,y_stride,uv_stride,uv_offset) : E_OUTOFMEMORY;
     IMFMediaBuffer_Release(buffer);
     if (FAILED(hr)) {
-        if (nv12) HeapFree(GetProcessHeap(),0,nv12);
         if (hr == MF_E_BUFFERTOOSMALL) {
             /* No frame reached the host. Leave the outstanding input request
              * available so the caller can retry with a complete sample. */
@@ -1223,17 +1320,22 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessInput_impl(IMFTransform *This, DWORD
      }
     }
     LeaveCriticalSection(&m->lock);
-    if(!tag){HeapFree(GetProcessHeap(),0,nv12);hr=E_UNEXPECTED;goto fail_slot;}
+    if(!tag){hr=E_UNEXPECTED;goto fail_slot;}
     memset(&in,0,sizeof(in));in.Version=VM_ENCODER_ABI_VERSION;in.Size=sizeof(in);in.SessionToken=m->encoder_config.SessionToken;
     in.BufferId=buffer_id;in.DataSize=total;in.Timestamp=tag;
     EnterCriticalSection(&m->lock);in.Flags=m->force_keyframe?VM_ENCODER_INPUT_FORCE_KEYFRAME:0;
     in.Flags |= m->pending_ltr << VM_ENCODER_INPUT_LTR_SHIFT;
     LeaveCriticalSection(&m->lock);in.YOffset=0;in.UVOffset=uv_offset;in.YStride=y_stride;in.UVStride=uv_stride;
+    LONGLONG t_queue=prof_now();
     EnterCriticalSection(&m->io_lock);
-    {int ok=vm_encoder_queue_input(m->session,&in,nv12,total);hr=ok?S_OK:hr_from_vm_error();}
+    {int ok=vm_encoder_queue_input_inplace(m->session,&in,m->in_buf,total);hr=ok?S_OK:hr_from_vm_error();}
     LeaveCriticalSection(&m->io_lock);
-    if(FAILED(hr)){HeapFree(GetProcessHeap(),0,nv12);goto fail_slot;}
-    HeapFree(GetProcessHeap(),0,nv12);
+    {LONGLONG t_done=prof_now();
+     EnterCriticalSection(&m->lock);
+     m->prof.frames++;m->prof.copy+=t_queue-t_copy;m->prof.queue+=t_done-t_queue;
+     if(timing_slot<DVM_MAX_INFLIGHT&&m->input_times[timing_slot].tag==tag)m->input_times[timing_slot].queued_qpc=t_done;
+     LeaveCriticalSection(&m->lock);}
+    if(FAILED(hr))goto fail_slot;
     EnterCriticalSection(&m->lock);m->pending_ltr=0;if(in.Flags&VM_ENCODER_INPUT_FORCE_KEYFRAME)m->force_keyframe=0;m->frames_in++;m->input_tick=GetTickCount64();if(!prefer_output_event(m) && m->inflight+m->packet_count<DVM_MAX_INFLIGHT&&!m->need_input_posted&&!m->draining){m->need_input_posted=1;post=1;}LeaveCriticalSection(&m->lock);
     if(m->wake_event)SetEvent(m->wake_event);if(post)post_event(m,METransformNeedInput,S_OK);
     return S_OK;
@@ -1842,6 +1944,8 @@ static ULONG STDMETHODCALLTYPE enc_Release(IMFTransform *This)
     dvm_logf("encoder destroyed: frames_in=%llu frames_out=%llu",
              (unsigned long long)m->frames_in,
              (unsigned long long)m->frames_out);
+    if (m->in_buf != NULL)
+        HeapFree(GetProcessHeap(), 0, m->in_buf);
     HeapFree(GetProcessHeap(), 0, m);
     dvm_mft_release_object();
     return 0;

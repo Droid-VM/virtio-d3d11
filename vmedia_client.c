@@ -665,6 +665,65 @@ int VM_CALL vm_encoder_get_packet(VM_SESSION *session,
     return 1;
 }
 
+int VM_CALL vm_encoder_queue_input_inplace(VM_SESSION *session,
+                                           const VM_ENCODER_INPUT *input,
+                                           void *buffer, uint32_t size)
+{
+    VM_ENCODER_INPUT request;
+    DWORD returned = 0;
+    if (!encoder_session_ok(session)) return 0;
+    if (input == NULL || buffer == NULL || size == 0 || input->DataSize != size ||
+        size > UINT32_MAX - sizeof(request)) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    request = *input;
+    request.Version = VM_ENCODER_ABI_VERSION;
+    request.Size = sizeof(request);
+    request.SessionToken = session->token;
+    memcpy(buffer, &request, sizeof(request));
+    if (!DeviceIoControl(session->handle, VM_IOCTL_ENC_QUEUE_INPUT, buffer,
+                         (DWORD)(sizeof(request) + size), NULL, 0, &returned, NULL)) {
+        set_error(GetLastError());
+        return 0;
+    }
+    set_error(0);
+    return 1;
+}
+
+int VM_CALL vm_encoder_get_packet_inplace(VM_SESSION *session, void *buffer,
+                                          uint32_t capacity, uint32_t timeout_ms)
+{
+    VM_ENCODER_GET_PACKET_IN request;
+    VM_ENCODER_PACKET_INFO *header = (VM_ENCODER_PACKET_INFO *)buffer;
+    DWORD returned = 0;
+    if (!encoder_session_ok(session)) return 0;
+    if (buffer == NULL || capacity == 0 || timeout_ms > 30000u ||
+        capacity > UINT32_MAX - sizeof(*header)) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    memset(&request, 0, sizeof(request));
+    request.Version = VM_ENCODER_ABI_VERSION;
+    request.Size = sizeof(request);
+    request.SessionToken = session->token;
+    request.TimeoutMs = timeout_ms;
+    request.Capacity = capacity;
+    if (!DeviceIoControl(session->handle, VM_IOCTL_ENC_GET_PACKET, &request, sizeof(request),
+                         buffer, (DWORD)(sizeof(*header) + capacity), &returned, NULL)) {
+        set_error(GetLastError());
+        return 0;
+    }
+    if (returned < sizeof(*header) || header->Version != VM_ENCODER_ABI_VERSION ||
+        header->Size != sizeof(*header) || header->SessionToken != session->token ||
+        header->BytesUsed > capacity || returned - sizeof(*header) < header->BytesUsed) {
+        set_error(ERROR_INVALID_DATA);
+        return 0;
+    }
+    set_error(0);
+    return 1;
+}
+
 int VM_CALL vm_encoder_control(VM_SESSION *session, uint32_t ioctl_code)
 {
     VM_ENCODER_CONTROL request;

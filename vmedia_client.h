@@ -136,6 +136,16 @@ VM_CLIENT_API int VM_CALL vm_encoder_queue_input(VM_SESSION *session,
     const VM_ENCODER_INPUT *input, const void *nv12, uint32_t size);
 VM_CLIENT_API int VM_CALL vm_encoder_get_packet(VM_SESSION *session,
     VM_ENCODER_PACKET_INFO *info, void *packet, uint32_t capacity, uint32_t timeout_ms);
+/* In-place variants for per-frame use: no allocation or extra copy.
+ * `buffer` holds a VM_ENCODER_INPUT header followed by `size` NV12 bytes; the
+ * header is filled from `input`.  For packets, `buffer` receives the
+ * VM_ENCODER_PACKET_INFO header followed by up to `capacity` payload bytes.
+ * A packet larger than `capacity` fails with ERROR_INSUFFICIENT_BUFFER and
+ * stays queued in the driver, so the caller can retry with a larger buffer. */
+VM_CLIENT_API int VM_CALL vm_encoder_queue_input_inplace(VM_SESSION *session,
+    const VM_ENCODER_INPUT *input, void *buffer, uint32_t size);
+VM_CLIENT_API int VM_CALL vm_encoder_get_packet_inplace(VM_SESSION *session,
+    void *buffer, uint32_t capacity, uint32_t timeout_ms);
 VM_CLIENT_API int VM_CALL vm_encoder_control(VM_SESSION *session, uint32_t ioctl_code);
 /* Driver .36+: synchronous backend bitrate SET; no cached success on failure. */
 VM_CLIENT_API int VM_CALL vm_encoder_set_bitrate(VM_SESSION *session, uint32_t bitrate);
