@@ -1122,6 +1122,17 @@ static HRESULT copy_nv12_input(IMFMediaBuffer *buffer, BYTE *dst, DWORD total,
         DWORD capacity = 0;
         hr = IMFMediaBuffer_Lock(buffer, &src, &capacity, &length);
         if (FAILED(hr)) return hr;
+        /* After a session reconnect the RDP server can hand over a full-size
+         * frame with CurrentLength 0 (seen at 1280x720 and 2560x1264).
+         * Rejecting it makes the server fall back to the software encoder,
+         * which reads the buffer anyway, so trust the capacity. */
+        if (length < (uint64_t)src_stride * (h + h / 2) &&
+            capacity >= (uint64_t)src_stride * (h + h / 2)) {
+            static LONG logged;
+            if (!InterlockedExchange(&logged, 1))
+                dvm_logf("NV12 buffer length=%lu below frame size, using capacity=%lu stride=%lu height=%lu",length,capacity,src_stride,h);
+            length = capacity;
+        }
         if (length < (uint64_t)src_stride * (h + h / 2)) {
             dvm_logf("short NV12 buffer length=%lu capacity=%lu stride=%lu height=%lu",length,capacity,src_stride,h);
             IMFMediaBuffer_Unlock(buffer);
