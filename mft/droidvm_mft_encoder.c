@@ -583,7 +583,11 @@ static HRESULT encoder_start(DvmEncoder *m)
     memset(&cfg,0,sizeof(cfg));
     cfg.Version=VM_ENCODER_ABI_VERSION; cfg.Size=sizeof(cfg); cfg.SessionToken=opened.SessionToken;
     cfg.Width=width; cfg.Height=height; cfg.YStride=width; cfg.UVStride=width;
-    cfg.UVOffset=width*height; cfg.FrameRateNum=frame_rate ? DVM_HI32(frame_rate) : 30;
+    /* Chroma after the luma rows rounded up to 32, as msm_vidc lays out its
+     * own NV12 frames: the host then encodes our input slots in place instead
+     * of copying every frame (2560x1260 -> 1280 rows). */
+    cfg.UVOffset=width*(opened.DriverVersion>=VMEDIA_ENCODER_PAD_MIN_DRIVER_VERSION?(height+31u)&~31u:height);
+    cfg.FrameRateNum=frame_rate ? DVM_HI32(frame_rate) : 30;
     cfg.FrameRateDen=frame_rate ? DVM_LO32(frame_rate) : 1; cfg.Bitrate=bitrate; cfg.GopFrames=gop;
     cfg.Flags=m->rate_control_mode==0u?VM_ENCODER_CONFIG_CBR:0u;
     if (m->rate_control_mode == 3u) {
@@ -1186,6 +1190,14 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessMessage_impl(IMFTransform *This,
 
 /* A 2D NV12 surface can have a zero IMFMediaBuffer current length. Its
  * contiguous representation has tightly packed rows regardless of pitch. */
+/* Luma rows past the visible ones, up to the chroma: the last visible row
+ * repeated (cheapest for the encoder to code; the stream crops them away). */
+static void pad_luma_rows(BYTE *dst, DWORD w, DWORD h, DWORD rows)
+{
+    for (DWORD row = h; row < rows; ++row)
+        memcpy(dst + (size_t)row * w, dst + (size_t)(h - 1) * w, w);
+}
+
 static HRESULT copy_nv12_input(IMFMediaBuffer *buffer, BYTE *dst, DWORD total,
                                DWORD w, DWORD h, DWORD src_stride,
                                DWORD y_stride, DWORD uv_stride, DWORD uv_offset)
@@ -1200,9 +1212,15 @@ static HRESULT copy_nv12_input(IMFMediaBuffer *buffer, BYTE *dst, DWORD total,
         hr = IMF2DBuffer_GetContiguousLength(surface, &length);
         if (SUCCEEDED(hr) && length != (uint64_t)w * (h + h / 2))
             hr = MF_E_INVALIDMEDIATYPE;
-        if (SUCCEEDED(hr) && y_stride == w && uv_stride == w && uv_offset == w * h) {
-            hr = IMF2DBuffer_ContiguousCopyTo(surface, dst, total);
+        if (SUCCEEDED(hr) && y_stride == w && uv_stride == w && uv_offset >= w * h) {
+            /* Packed rows: straight in, then the chroma moved down past the
+             * padded luma rows (no intermediate copy of the frame). */
+            hr = IMF2DBuffer_ContiguousCopyTo(surface, dst, w * h + w * (h / 2));
             IMF2DBuffer_Release(surface);
+            if (SUCCEEDED(hr) && uv_offset != w * h) {
+                memmove(dst + uv_offset, dst + (size_t)w * h, (size_t)w * (h / 2));
+                pad_luma_rows(dst, w, h, uv_offset / w);
+            }
             return hr;
         }
         if (SUCCEEDED(hr)) {
@@ -1237,15 +1255,19 @@ static HRESULT copy_nv12_input(IMFMediaBuffer *buffer, BYTE *dst, DWORD total,
         }
     }
 
-    /* Padding only exists when the host layout is wider/taller than the frame. */
-    if (y_stride != w || uv_stride != w || uv_offset != w * h ||
-        total != uv_offset + uv_stride * (h / 2)) {
+    /* Padding only exists when the host layout is wider/taller than the frame;
+     * rows of padding alone (packed strides) are filled after the copy. */
+    if (y_stride != w || uv_stride != w || total != uv_offset + uv_stride * (h / 2)) {
         memset(dst, 16, uv_offset);
         memset(dst + uv_offset, 128, total - uv_offset);
     }
     if (src_stride == w && y_stride == w && uv_stride == w && uv_offset == w * h) {
         memcpy(dst, src, (size_t)w * h);
         memcpy(dst + uv_offset, src + (size_t)h * src_stride, (size_t)w * (h / 2));
+    } else if (src_stride == w && y_stride == w && uv_stride == w && uv_offset > w * h) {
+        memcpy(dst, src, (size_t)w * h);
+        memcpy(dst + uv_offset, src + (size_t)h * src_stride, (size_t)w * (h / 2));
+        pad_luma_rows(dst, w, h, uv_offset / w);
     } else {
     for (DWORD row = 0; row < h; ++row)
         memcpy(dst + (size_t)row * y_stride, src + (size_t)row * src_stride, w);

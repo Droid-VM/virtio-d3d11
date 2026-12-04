@@ -76,6 +76,11 @@
  * VM_ENCODER_INPUT_IN_PLACE and no payload (DataSize = bytes written). */
 #define VM_IOCTL_ENC_MAP_INPUTS      0x00222050u
 #define VM_IOCTL_ENC_ACQUIRE_INPUT   0x00222054u
+/* First driver whose encoder CONFIG takes a padded luma plane: UVOffset a
+ * larger multiple of YStride than YStride * Height (at most 64 extra rows).
+ * The device is given the padded frame and the visible Height as its crop, so
+ * a frame laid out like the hardware encoder's own goes to it uncopied. */
+#define VMEDIA_ENCODER_PAD_MIN_DRIVER_VERSION 0x00010032u
 #define VM_SEND_FLAG_OWNED_CAPTURE   0x00000002u  /* VM_SEND_IN_EX.Flags of a PREPARE */
 #define VM_FRAME_MAP_FLAG_OWNED      0x00000002u  /* VM_FRAME_MAP.Flags */
 #define VM_ATTACH_MAX_BUFFERS        32u
