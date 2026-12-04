@@ -89,7 +89,7 @@ typedef struct DvmInputTime {
 
 /* PROF: per-stage timing, logged every 100 packets when DROIDVM_MFT_LOG is set. */
 typedef struct DvmProf {
-    LONGLONG copy, queue, wait, poll_time;
+    LONGLONG copy, queue, wait, poll_time, acquire, lockwait;
     uint32_t frames, packets, polls;
 } DvmProf;
 
@@ -168,6 +168,15 @@ typedef struct DvmEncoder {
     DvmProf                           prof;
     uint8_t                          *in_buf;      /* VM_ENCODER_INPUT + NV12, reused per frame */
     uint32_t                          in_buf_size;
+    /* ENCODER IN-PLACE: the session's input slots mapped here (in_map_state 1),
+     * so a frame is copied once, straight into the pool the host reads; -1 =
+     * the driver has no such mapping, every frame goes through in_buf.  A slot
+     * reserved for a frame that then could not be copied is kept for the next. */
+    VM_ENCODER_INPUT_MAP              in_map;
+    int                               in_map_state;
+    int                               reserved_valid;
+    uint32_t                          reserved_slot;
+    uint32_t                          reserved_id;
 } DvmEncoder;
 
 #define DVM_ENC_FROM_EVENT(p) \
@@ -438,8 +447,8 @@ static DWORD WINAPI encoder_worker(void *arg)
                     DvmProf *pf=&m->prof;
                     pf->wait+=prof_now()-m->input_times[i].queued_qpc;
                     if(++pf->packets%100u==0u){
-                        dvm_logf("PROF %u packets: copy %.2f ms queue %.2f ms queued->packet %.2f ms polls/packet %.1f poll %.3f ms",
-                                 pf->packets,prof_ms(pf->copy,pf->frames),prof_ms(pf->queue,pf->frames),
+                        dvm_logf("PROF %u packets: copy %.2f ms (acquire %.2f, io_lock wait %.2f) queue %.2f ms queued->packet %.2f ms polls/packet %.1f poll %.3f ms",
+                                 pf->packets,prof_ms(pf->copy,pf->frames),prof_ms(pf->acquire,pf->frames),prof_ms(pf->lockwait,pf->frames),prof_ms(pf->queue,pf->frames),
                                  prof_ms(pf->wait,pf->packets),pf->packets?(double)pf->polls/pf->packets:0.0,
                                  prof_ms(pf->poll_time,pf->polls));
                     }
@@ -592,6 +601,14 @@ static HRESULT encoder_start(DvmEncoder *m)
     if (!vm_encoder_configure(session,&cfg)) { HRESULT hr=hr_from_vm_error();dvm_logf("encoder CONFIG failed: %ux%u hr=%08lX",width,height,(unsigned long)hr); vm_close(session); return hr; }
     if (!m->wake_event) m->wake_event=CreateEventW(NULL,FALSE,FALSE,NULL);
     if (!m->wake_event) { vm_close(session); return HRESULT_FROM_WIN32(GetLastError()); }
+    m->reserved_valid=0;
+    if (vm_encoder_map_inputs(session,&m->in_map)) {
+        m->in_map_state=1;
+        dvm_logf("encoder input in place: %u slot(s) of %u bytes mapped",m->in_map.Count,m->in_map.BufferLen);
+    } else {
+        m->in_map_state=-1;
+        dvm_logf("encoder input in place unavailable (error %lu): frames go through the driver",(unsigned long)GetLastError());
+    }
     EnterCriticalSection(&m->lock);
     m->session=session; m->encoder_config=cfg; m->worker_stop=0; m->drain_done=0;m->drain_requested=0;m->drain_complete_posted=0;m->active_outputs=0;
     m->worker=CreateThread(NULL,0,encoder_worker,m,0,&tid);
@@ -1247,6 +1264,7 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessInput_impl(IMFTransform *This, DWORD
     DvmEncoder *m=(DvmEncoder *)This;
     IMFMediaBuffer *buffer=NULL;
     uint8_t *nv12=NULL;
+    int in_place=0;
     uint32_t w,h,src_stride,y_stride,uv_stride,uv_offset,total,buffer_id;
     uint64_t tag=0;
     LONGLONG sample_time=0,sample_duration=0;
@@ -1285,12 +1303,33 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessInput_impl(IMFTransform *This, DWORD
     /* One reusable buffer: VM_ENCODER_INPUT header + NV12 payload, sent as is
      * (no per-frame 5 MB allocations, no second copy behind the header).
      * Only the input path touches it; the client serialises ProcessInput. */
-    if(m->in_buf_size<sizeof(VM_ENCODER_INPUT)+total){
-        if(m->in_buf)HeapFree(GetProcessHeap(),0,m->in_buf);
-        m->in_buf=(uint8_t *)HeapAlloc(GetProcessHeap(),0,sizeof(VM_ENCODER_INPUT)+total);
-        m->in_buf_size=m->in_buf?(uint32_t)(sizeof(VM_ENCODER_INPUT)+total):0u;
+    /* In place: a slot of the pool reserved for this frame, written through our
+     * mapping; otherwise (no mapping, or no free slot yet) the driver copies. */
+    nv12=NULL;in_place=0;
+    if(m->in_map_state==1&&total<=m->in_map.BufferLen){
+        uint32_t slot=0;int ok=1;
+        if(m->reserved_valid){slot=m->reserved_slot;buffer_id=m->reserved_id;}
+        else{
+            LONGLONG t_a0=prof_now(),t_a1;
+            EnterCriticalSection(&m->io_lock);
+            t_a1=prof_now();
+            ok=vm_encoder_acquire_input(m->session,buffer_id,&slot);
+            LeaveCriticalSection(&m->io_lock);
+            m->prof.lockwait+=t_a1-t_a0;m->prof.acquire+=prof_now()-t_a1;
+        }
+        if(ok&&slot<m->in_map.Count&&m->in_map.Va[slot]){
+            nv12=(BYTE *)(uintptr_t)m->in_map.Va[slot];in_place=1;
+            m->reserved_valid=1;m->reserved_slot=slot;m->reserved_id=buffer_id;
+        }
     }
-    nv12=m->in_buf?m->in_buf+sizeof(VM_ENCODER_INPUT):NULL;
+    if(!in_place){
+        if(m->in_buf_size<sizeof(VM_ENCODER_INPUT)+total){
+            if(m->in_buf)HeapFree(GetProcessHeap(),0,m->in_buf);
+            m->in_buf=(uint8_t *)HeapAlloc(GetProcessHeap(),0,sizeof(VM_ENCODER_INPUT)+total);
+            m->in_buf_size=m->in_buf?(uint32_t)(sizeof(VM_ENCODER_INPUT)+total):0u;
+        }
+        nv12=m->in_buf?m->in_buf+sizeof(VM_ENCODER_INPUT):NULL;
+    }
     hr=nv12 ? copy_nv12_input(buffer,nv12,total,w,h,src_stride,y_stride,uv_stride,uv_offset) : E_OUTOFMEMORY;
     IMFMediaBuffer_Release(buffer);
     if (FAILED(hr)) {
@@ -1328,7 +1367,9 @@ static HRESULT STDMETHODCALLTYPE enc_ProcessInput_impl(IMFTransform *This, DWORD
     LeaveCriticalSection(&m->lock);in.YOffset=0;in.UVOffset=uv_offset;in.YStride=y_stride;in.UVStride=uv_stride;
     LONGLONG t_queue=prof_now();
     EnterCriticalSection(&m->io_lock);
-    {int ok=vm_encoder_queue_input_inplace(m->session,&in,m->in_buf,total);hr=ok?S_OK:hr_from_vm_error();}
+    m->prof.lockwait+=prof_now()-t_queue;
+    {int ok=in_place?vm_encoder_queue_input_slot(m->session,&in):vm_encoder_queue_input_inplace(m->session,&in,m->in_buf,total);hr=ok?S_OK:hr_from_vm_error();}
+    if(in_place)m->reserved_valid=0;
     LeaveCriticalSection(&m->io_lock);
     {LONGLONG t_done=prof_now();
      EnterCriticalSection(&m->lock);

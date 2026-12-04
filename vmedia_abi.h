@@ -68,6 +68,14 @@
  * The memory must stay valid until the session is closed or flushed. */
 #define VM_IOCTL_WAIT_FORMAT         0x00222048u
 #define VM_IOCTL_ATTACH_CAPTURE      0x0022204Cu
+/* ENCODER IN-PLACE (2026-12-04): MAP_INPUTS maps every input slot of the
+ * encoder session into the caller (VM_ENCODER_CONTROL in, VM_ENCODER_INPUT_MAP
+ * out, valid until CLOSE); ACQUIRE_INPUT reserves a free slot for a BufferId
+ * (VM_ENCODER_ACQUIRE in and out); the caller writes the NV12 frame into
+ * Va[Slot] in the QUEUE_INPUT layout and commits it with QUEUE_INPUT carrying
+ * VM_ENCODER_INPUT_IN_PLACE and no payload (DataSize = bytes written). */
+#define VM_IOCTL_ENC_MAP_INPUTS      0x00222050u
+#define VM_IOCTL_ENC_ACQUIRE_INPUT   0x00222054u
 #define VM_SEND_FLAG_OWNED_CAPTURE   0x00000002u  /* VM_SEND_IN_EX.Flags of a PREPARE */
 #define VM_FRAME_MAP_FLAG_OWNED      0x00000002u  /* VM_FRAME_MAP.Flags */
 #define VM_ATTACH_MAX_BUFFERS        32u
@@ -86,6 +94,8 @@
 #define VM_ENCODER_CONFIG_LTR_SHIFT 16u
 #define VM_ENCODER_INPUT_LTR_SHIFT 8u
 #define VM_ENCODER_INPUT_FORCE_KEYFRAME 1u
+#define VM_ENCODER_INPUT_IN_PLACE 2u
+#define VM_ENCODER_MAX_INPUTS 8u
 #define VM_ENCODER_EVENT_INPUT_DONE 1u
 #define VM_ENCODER_EVENT_OUTPUT_DONE 2u
 #define VM_ENCODER_EVENT_DRAIN_DONE 3u
@@ -281,6 +291,25 @@ typedef struct _VM_ENCODER_INPUT {
     uint32_t       Reserved1;  /* must be 0; keeps the header 8-byte aligned */
 } VM_ENCODER_INPUT;
 
+typedef struct _VM_ENCODER_INPUT_MAP {
+    uint32_t       Version;  /* VM_ENCODER_ABI_VERSION */
+    uint32_t       Size;  /* 88 */
+    uint32_t       SessionToken;  /* OPEN session generation token */
+    uint32_t       Count;  /* input slots mapped, Va[0..Count] */
+    uint32_t       BufferLen;  /* bytes writable at each Va */
+    uint32_t       Reserved0;  /* 0 */
+    uint64_t       Va[VM_ENCODER_MAX_INPUTS];  /* slot i in the caller's address space (cached) */
+} VM_ENCODER_INPUT_MAP;
+
+typedef struct _VM_ENCODER_ACQUIRE {
+    uint32_t       Version;  /* VM_ENCODER_ABI_VERSION */
+    uint32_t       Size;  /* 24 */
+    uint32_t       SessionToken;  /* OPEN session generation token */
+    uint32_t       BufferId;  /* identity QUEUE_INPUT commits */
+    uint32_t       Slot;  /* out: index into VM_ENCODER_INPUT_MAP.Va */
+    uint32_t       Reserved0;  /* 0 */
+} VM_ENCODER_ACQUIRE;
+
 typedef struct _VM_ENCODER_GET_PACKET_IN {
     uint32_t       Version;  /* VM_ENCODER_ABI_VERSION */
     uint32_t       Size;  /* request structure size */
@@ -455,6 +484,8 @@ typedef char vm_assert_VM_FRAME_MAP_size[(sizeof(VM_FRAME_MAP) == 48) ? 1 : -1];
 typedef char vm_assert_VM_RELEASE_FRAME_IN_size[(sizeof(VM_RELEASE_FRAME_IN) == 16) ? 1 : -1];
 typedef char vm_assert_VM_ENCODER_CONFIG_size[(sizeof(VM_ENCODER_CONFIG) == 56) ? 1 : -1];
 typedef char vm_assert_VM_ENCODER_INPUT_size[(sizeof(VM_ENCODER_INPUT) == 56) ? 1 : -1];
+typedef char vm_assert_VM_ENCODER_INPUT_MAP_size[(sizeof(VM_ENCODER_INPUT_MAP) == 88) ? 1 : -1];
+typedef char vm_assert_VM_ENCODER_ACQUIRE_size[(sizeof(VM_ENCODER_ACQUIRE) == 24) ? 1 : -1];
 typedef char vm_assert_VM_ENCODER_GET_PACKET_IN_size[(sizeof(VM_ENCODER_GET_PACKET_IN) == 24) ? 1 : -1];
 typedef char vm_assert_VM_ENCODER_PACKET_INFO_size[(sizeof(VM_ENCODER_PACKET_INFO) == 32) ? 1 : -1];
 typedef char vm_assert_VM_ENCODER_CONTROL_size[(sizeof(VM_ENCODER_CONTROL) == 16) ? 1 : -1];

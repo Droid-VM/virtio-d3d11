@@ -146,6 +146,14 @@ VM_CLIENT_API int VM_CALL vm_encoder_queue_input_inplace(VM_SESSION *session,
     const VM_ENCODER_INPUT *input, void *buffer, uint32_t size);
 VM_CLIENT_API int VM_CALL vm_encoder_get_packet_inplace(VM_SESSION *session,
     void *buffer, uint32_t capacity, uint32_t timeout_ms);
+/* ENCODER IN-PLACE: map the session's input slots (once, after configure),
+ * reserve one for a frame, then commit it with vm_encoder_queue_input_slot
+ * after writing the frame at map->Va[slot]. */
+VM_CLIENT_API int VM_CALL vm_encoder_map_inputs(VM_SESSION *session, VM_ENCODER_INPUT_MAP *map);
+VM_CLIENT_API int VM_CALL vm_encoder_acquire_input(VM_SESSION *session, uint32_t buffer_id,
+                                                   uint32_t *slot);
+VM_CLIENT_API int VM_CALL vm_encoder_queue_input_slot(VM_SESSION *session,
+                                                      const VM_ENCODER_INPUT *input);
 VM_CLIENT_API int VM_CALL vm_encoder_control(VM_SESSION *session, uint32_t ioctl_code);
 /* Driver .36+: synchronous backend bitrate SET; no cached success on failure. */
 VM_CLIENT_API int VM_CALL vm_encoder_set_bitrate(VM_SESSION *session, uint32_t bitrate);

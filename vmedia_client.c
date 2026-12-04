@@ -691,6 +691,78 @@ int VM_CALL vm_encoder_queue_input_inplace(VM_SESSION *session,
     return 1;
 }
 
+int VM_CALL vm_encoder_map_inputs(VM_SESSION *session, VM_ENCODER_INPUT_MAP *map)
+{
+    VM_ENCODER_CONTROL request;
+    DWORD returned = 0;
+    if (!encoder_session_ok(session)) return 0;
+    if (map == NULL) { set_error(ERROR_INVALID_PARAMETER); return 0; }
+    memset(&request, 0, sizeof(request));
+    request.Version = VM_ENCODER_ABI_VERSION;
+    request.Size = sizeof(request);
+    request.SessionToken = session->token;
+    memset(map, 0, sizeof(*map));
+    if (!DeviceIoControl(session->handle, VM_IOCTL_ENC_MAP_INPUTS, &request, sizeof(request),
+                         map, sizeof(*map), &returned, NULL)) {
+        set_error(GetLastError());
+        return 0;
+    }
+    if (returned != sizeof(*map) || map->Version != VM_ENCODER_ABI_VERSION ||
+        map->Size != sizeof(*map) || map->SessionToken != session->token ||
+        map->Count == 0 || map->Count > VM_ENCODER_MAX_INPUTS) {
+        set_error(ERROR_INVALID_DATA);
+        return 0;
+    }
+    set_error(0);
+    return 1;
+}
+
+int VM_CALL vm_encoder_acquire_input(VM_SESSION *session, uint32_t buffer_id, uint32_t *slot)
+{
+    VM_ENCODER_ACQUIRE request;
+    DWORD returned = 0;
+    if (!encoder_session_ok(session)) return 0;
+    if (slot == NULL) { set_error(ERROR_INVALID_PARAMETER); return 0; }
+    memset(&request, 0, sizeof(request));
+    request.Version = VM_ENCODER_ABI_VERSION;
+    request.Size = sizeof(request);
+    request.SessionToken = session->token;
+    request.BufferId = buffer_id;
+    if (!DeviceIoControl(session->handle, VM_IOCTL_ENC_ACQUIRE_INPUT, &request, sizeof(request),
+                         &request, sizeof(request), &returned, NULL)) {
+        set_error(GetLastError());
+        return 0;
+    }
+    if (returned != sizeof(request) || request.BufferId != buffer_id ||
+        request.Slot >= VM_ENCODER_MAX_INPUTS) {
+        set_error(ERROR_INVALID_DATA);
+        return 0;
+    }
+    *slot = request.Slot;
+    set_error(0);
+    return 1;
+}
+
+int VM_CALL vm_encoder_queue_input_slot(VM_SESSION *session, const VM_ENCODER_INPUT *input)
+{
+    VM_ENCODER_INPUT request;
+    DWORD returned = 0;
+    if (!encoder_session_ok(session)) return 0;
+    if (input == NULL || input->DataSize == 0) { set_error(ERROR_INVALID_PARAMETER); return 0; }
+    request = *input;
+    request.Version = VM_ENCODER_ABI_VERSION;
+    request.Size = sizeof(request);
+    request.SessionToken = session->token;
+    request.Flags |= VM_ENCODER_INPUT_IN_PLACE;
+    if (!DeviceIoControl(session->handle, VM_IOCTL_ENC_QUEUE_INPUT, &request, sizeof(request),
+                         NULL, 0, &returned, NULL)) {
+        set_error(GetLastError());
+        return 0;
+    }
+    set_error(0);
+    return 1;
+}
+
 int VM_CALL vm_encoder_get_packet_inplace(VM_SESSION *session, void *buffer,
                                           uint32_t capacity, uint32_t timeout_ms)
 {
