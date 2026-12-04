@@ -76,6 +76,11 @@
  * VM_ENCODER_INPUT_IN_PLACE and no payload (DataSize = bytes written). */
 #define VM_IOCTL_ENC_MAP_INPUTS      0x00222050u
 #define VM_IOCTL_ENC_ACQUIRE_INPUT   0x00222054u
+/* ENC_SET_NOTIFY (VM_ENCODER_NOTIFY in): the driver sets this auto-reset event
+ * on every device interrupt until CLOSE (Handle 0 clears it), so a client can
+ * wait for packets instead of polling GET_PACKET. */
+#define VM_IOCTL_ENC_SET_NOTIFY      0x00222058u
+#define VMEDIA_ENCODER_NOTIFY_MIN_DRIVER_VERSION 0x00010033u
 /* First driver whose encoder CONFIG takes a padded luma plane: UVOffset a
  * larger multiple of YStride than YStride * Height (at most 64 extra rows).
  * The device is given the padded frame and the visible Height as its crop, so
@@ -315,6 +320,14 @@ typedef struct _VM_ENCODER_ACQUIRE {
     uint32_t       Reserved0;  /* 0 */
 } VM_ENCODER_ACQUIRE;
 
+typedef struct _VM_ENCODER_NOTIFY {
+    uint32_t       Version;  /* VM_ENCODER_ABI_VERSION */
+    uint32_t       Size;  /* 24 */
+    uint32_t       SessionToken;  /* OPEN session generation token */
+    uint32_t       Reserved0;  /* 0 */
+    uint64_t       Handle;  /* event HANDLE (EVENT_MODIFY_STATE), 0 = clear */
+} VM_ENCODER_NOTIFY;
+
 typedef struct _VM_ENCODER_GET_PACKET_IN {
     uint32_t       Version;  /* VM_ENCODER_ABI_VERSION */
     uint32_t       Size;  /* request structure size */
@@ -491,6 +504,7 @@ typedef char vm_assert_VM_ENCODER_CONFIG_size[(sizeof(VM_ENCODER_CONFIG) == 56) 
 typedef char vm_assert_VM_ENCODER_INPUT_size[(sizeof(VM_ENCODER_INPUT) == 56) ? 1 : -1];
 typedef char vm_assert_VM_ENCODER_INPUT_MAP_size[(sizeof(VM_ENCODER_INPUT_MAP) == 88) ? 1 : -1];
 typedef char vm_assert_VM_ENCODER_ACQUIRE_size[(sizeof(VM_ENCODER_ACQUIRE) == 24) ? 1 : -1];
+typedef char vm_assert_VM_ENCODER_NOTIFY_size[(sizeof(VM_ENCODER_NOTIFY) == 24) ? 1 : -1];
 typedef char vm_assert_VM_ENCODER_GET_PACKET_IN_size[(sizeof(VM_ENCODER_GET_PACKET_IN) == 24) ? 1 : -1];
 typedef char vm_assert_VM_ENCODER_PACKET_INFO_size[(sizeof(VM_ENCODER_PACKET_INFO) == 32) ? 1 : -1];
 typedef char vm_assert_VM_ENCODER_CONTROL_size[(sizeof(VM_ENCODER_CONTROL) == 16) ? 1 : -1];

@@ -68,7 +68,14 @@ static const GUID k_iid_icodecapi = {
 /* Poll interval while a frame is in flight.  Waits go through a
  * high-resolution timer: a plain 1-2 ms timeout sleeps a whole 15.6 ms
  * scheduler tick at the default timer resolution. */
+/* With a driver notify event the timer is only the fallback for a missed
+ * interrupt (or a device on the polling path). */
+#ifndef DVM_NOTIFY_FALLBACK_100NS
+#define DVM_NOTIFY_FALLBACK_100NS (-20000LL)
+#endif
+#ifndef DVM_POLL_INTERVAL_100NS
 #define DVM_POLL_INTERVAL_100NS (-10000LL)
+#endif
 
 typedef struct DvmPacket {
     struct DvmPacket *next;
@@ -128,6 +135,8 @@ typedef struct DvmEncoder {
     VM_ENCODER_CONFIG                 encoder_config;
     HANDLE                            worker;
     HANDLE                            wake_event;
+    HANDLE                            notify_event;  /* set by the driver on device interrupts */
+    int                               notify_ok;  /* the open session has notify_event registered */
     int                               worker_stop;
     int                               worker_started;
     int                               drain_done;
@@ -324,12 +333,14 @@ static void worker_sleep(DvmEncoder *m, HANDLE timer)
 {
     if (timer) {
         LARGE_INTEGER due;
-        HANDLE handles[2];
-        due.QuadPart = DVM_POLL_INTERVAL_100NS;
+        HANDLE handles[3];
+        DWORD count = 2;
+        due.QuadPart = m->notify_ok ? DVM_NOTIFY_FALLBACK_100NS : DVM_POLL_INTERVAL_100NS;
         if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
             handles[0] = m->wake_event;
             handles[1] = timer;
-            WaitForMultipleObjects(2, handles, FALSE, 100);
+            if (m->notify_ok) handles[count++] = m->notify_event;
+            WaitForMultipleObjects(count, handles, FALSE, 100);
             return;
         }
     }
@@ -605,6 +616,13 @@ static HRESULT encoder_start(DvmEncoder *m)
     if (!vm_encoder_configure(session,&cfg)) { HRESULT hr=hr_from_vm_error();dvm_logf("encoder CONFIG failed: %ux%u hr=%08lX",width,height,(unsigned long)hr); vm_close(session); return hr; }
     if (!m->wake_event) m->wake_event=CreateEventW(NULL,FALSE,FALSE,NULL);
     if (!m->wake_event) { vm_close(session); return HRESULT_FROM_WIN32(GetLastError()); }
+    if (!m->notify_event) m->notify_event=CreateEventW(NULL,FALSE,FALSE,NULL);
+    m->notify_ok=0;
+    if (m->notify_event && opened.DriverVersion >= VMEDIA_ENCODER_NOTIFY_MIN_DRIVER_VERSION) {
+        ResetEvent(m->notify_event);
+        m->notify_ok=vm_encoder_set_notify(session,m->notify_event);
+        if(!m->notify_ok)dvm_logf("encoder notify unavailable (error %lu): polling",(unsigned long)vm_last_error());
+    }
     m->reserved_valid=0;
     if (vm_encoder_map_inputs(session,&m->in_map)) {
         m->in_map_state=1;
@@ -622,7 +640,7 @@ static HRESULT encoder_start(DvmEncoder *m)
     }
     m->worker_started=1;
     LeaveCriticalSection(&m->lock);
-    dvm_logf("encoder opened: %ux%u stride=%u uv=%u driver=%08X",width,height,cfg.YStride,cfg.UVOffset,opened.DriverVersion);
+    dvm_logf("encoder opened: %ux%u stride=%u uv=%u driver=%08X notify=%d",width,height,cfg.YStride,cfg.UVOffset,opened.DriverVersion,m->notify_ok);
     return S_OK;
 }
 
@@ -1987,6 +2005,10 @@ static ULONG STDMETHODCALLTYPE enc_Release(IMFTransform *This)
     if (m->wake_event != NULL) {
         CloseHandle(m->wake_event);
         m->wake_event = NULL;
+    }
+    if (m->notify_event != NULL) {
+        CloseHandle(m->notify_event);
+        m->notify_event = NULL;
     }
     if (m->events != NULL) {
         IMFMediaEventQueue_Shutdown(m->events);

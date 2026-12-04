@@ -152,6 +152,10 @@ VM_CLIENT_API int VM_CALL vm_encoder_get_packet_inplace(VM_SESSION *session,
 VM_CLIENT_API int VM_CALL vm_encoder_map_inputs(VM_SESSION *session, VM_ENCODER_INPUT_MAP *map);
 VM_CLIENT_API int VM_CALL vm_encoder_acquire_input(VM_SESSION *session, uint32_t buffer_id,
                                                    uint32_t *slot);
+/* Have the driver set `event` (auto-reset) on every device interrupt until
+ * CLOSE; NULL clears it. Fails on drivers before
+ * VMEDIA_ENCODER_NOTIFY_MIN_DRIVER_VERSION: keep polling then. */
+VM_CLIENT_API int VM_CALL vm_encoder_set_notify(VM_SESSION *session, HANDLE event);
 VM_CLIENT_API int VM_CALL vm_encoder_queue_input_slot(VM_SESSION *session,
                                                       const VM_ENCODER_INPUT *input);
 VM_CLIENT_API int VM_CALL vm_encoder_control(VM_SESSION *session, uint32_t ioctl_code);

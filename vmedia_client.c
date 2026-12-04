@@ -743,6 +743,25 @@ int VM_CALL vm_encoder_acquire_input(VM_SESSION *session, uint32_t buffer_id, ui
     return 1;
 }
 
+int VM_CALL vm_encoder_set_notify(VM_SESSION *session, HANDLE event)
+{
+    VM_ENCODER_NOTIFY request;
+    DWORD returned = 0;
+    if (!encoder_session_ok(session)) return 0;
+    memset(&request, 0, sizeof(request));
+    request.Version = VM_ENCODER_ABI_VERSION;
+    request.Size = sizeof(request);
+    request.SessionToken = session->token;
+    request.Handle = (uint64_t)(uintptr_t)event;
+    if (!DeviceIoControl(session->handle, VM_IOCTL_ENC_SET_NOTIFY, &request, sizeof(request),
+                         NULL, 0, &returned, NULL)) {
+        set_error(GetLastError());
+        return 0;
+    }
+    set_error(0);
+    return 1;
+}
+
 int VM_CALL vm_encoder_queue_input_slot(VM_SESSION *session, const VM_ENCODER_INPUT *input)
 {
     VM_ENCODER_INPUT request;
