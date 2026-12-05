@@ -1144,11 +1144,18 @@ TRITON_LAYER_EXPORT HRESULT APIENTRY tritonGetCaps(
          * mask and the runtime rejects the adapter (falling back to WARP).
          * The host backend satisfies 10.x as a subset of its 11.x support,
          * so report the contiguous range. */
+        /* Do NOT advertise D3D11_1DDI_3DPIPELINELEVEL_11_1: FL 11_1 mandates
+         * Target-Independent Rasterization (ForcedSampleCount = 4/8/16 on a
+         * single-sampled RTV). DXVK ignores ForcedSampleCount whenever an RTV
+         * is bound and Turnip/Adreno lacks mixed-sample rasterization, so DWM
+         * / Direct2D's 16x TIR path renderer (R16_UINT SV_Coverage + countbits
+         * * 0.0625) receives a 1-bit mask and renders vector/Lottie UI icons
+         * at 1/16 (6.25%) opacity. Capping at FL 11_0 keeps all D3D11.1 DDI
+         * features while routing D2D/DWM onto its analytical-AA FL 11_0 path. */
         pCaps->Caps =
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1) |
-            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0) |
-            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_11_1);
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0);
         break;
     }
     case D3DWDDM2_0DDICAPS_MEMORY_ARCHITECTURE: {
