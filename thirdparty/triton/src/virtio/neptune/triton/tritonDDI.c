@@ -1095,10 +1095,11 @@ TRITON_LAYER_EXPORT HRESULT APIENTRY tritonGetCaps(
          * rasterization tier).  All three are backed by the host.  The
          * typed-UAV-load claim is backed per-format by UAV_READS in
          * tritonTranslateFormatSupport -- keep the two in sync. */
+        /* Do not advertise SHADER_ROVS when the underlying Vulkan driver
+         * (e.g. Turnip) does not expose VK_EXT_fragment_shader_interlock. */
         pCaps->Caps = D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X |
                       D3D11DDICAPS_SHADER_SPECIFIED_STENCIL_REF |
-                      D3D11DDICAPS_SHADER_TYPED_UAV_LOAD_ADDITIONAL_FORMATS |
-                      D3D11DDICAPS_SHADER_ROVS;
+                      D3D11DDICAPS_SHADER_TYPED_UAV_LOAD_ADDITIONAL_FORMATS;
         break;
     }
     case D3D11_1DDICAPS_D3D11_OPTIONS: {
