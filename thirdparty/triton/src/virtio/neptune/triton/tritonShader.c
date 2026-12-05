@@ -796,27 +796,28 @@ void tritonResolveInputLayout(PTRITON_DEVICE pD)
      * corrected private copy of the VS in its place (rationale in
      * tritonReconcileVsInputSig). */
     unsigned char compReg[32] = { 0 };
+    BOOL hasIntFormat = FALSE;
     for (UINT i = 0; i < e->NumElements; ++i) {
         UINT reg = e->pElements[i].InputRegister;
         if (reg >= 32) continue;
-        compReg[reg] = tritonDxgiFormatComp((UINT)e->pElements[i].Format);
+        unsigned char c = tritonDxgiFormatComp((UINT)e->pElements[i].Format);
+        compReg[reg] = c;
+        if (c) hasIntFormat = TRUE;
     }
-#ifndef TRITON_BUILD_COMMON_TRANSLATION_LAYER
-    SIZE_T cbRecon = 0;
-    void *pRecon = NULL;
-    if (npt_host_workaround_flags() & NPT_WA_TYPE_VS_INPUT_FROM_VERTEX_FORMAT)
-        pRecon = tritonReconcileVsInputSig(vs->pBytecode, vs->cbBytecode,
-                                           compReg, &cbRecon);
-    if (pRecon) {
-        HRESULT hrv = ID3D11Device1_CreateVertexShader(pD->pDev1, pRecon, cbRecon,
-                                                       NULL, &e->pReconVS);
-        if (FAILED(hrv)) {
-            TR_LOG("ResolveInputLayout: reconciled CreateVertexShader failed 0x%08lx", hrv);
-            e->pReconVS = NULL;
+    if (hasIntFormat) {
+        SIZE_T cbRecon = 0;
+        void *pRecon = tritonReconcileVsInputSig(vs->pBytecode, vs->cbBytecode,
+                                                 compReg, &cbRecon);
+        if (pRecon) {
+            HRESULT hrv = ID3D11Device1_CreateVertexShader(pD->pDev1, pRecon, cbRecon,
+                                                           NULL, &e->pReconVS);
+            if (FAILED(hrv)) {
+                TR_LOG("ResolveInputLayout: reconciled CreateVertexShader failed 0x%08lx", hrv);
+                e->pReconVS = NULL;
+            }
+            HeapFree(GetProcessHeap(), 0, pRecon);
         }
-        HeapFree(GetProcessHeap(), 0, pRecon);
     }
-#endif
     /* CreateInputLayout validates the element descs against an input
      * signature, and the bound VS frequently declares more inputs than this
      * layout binds, which dxvk rejects (see tritonBuildInputSigDxbc).  Pass a

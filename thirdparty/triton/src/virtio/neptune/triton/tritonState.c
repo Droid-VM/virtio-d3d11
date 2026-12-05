@@ -536,6 +536,7 @@ tritonDestroyElementLayout(D3D10DDI_HDEVICE hDevice, D3D10DDI_HELEMENTLAYOUT hLa
     if (!e) return;
     if (pD && pD->pCurrentLayout == e) pD->pCurrentLayout = NULL;
     if (e->pLayout)   { ID3D11InputLayout_Release(e->pLayout); e->pLayout = NULL; }
+    if (pD && e->pReconVS && pD->pBoundReconVS == e->pReconVS) tritonUnbindReconVs(pD);
     if (e->pReconVS)  { ID3D11VertexShader_Release(e->pReconVS); e->pReconVS = NULL; }
     if (e->pElements) { HeapFree(GetProcessHeap(), 0, e->pElements); e->pElements = NULL; }
     e->NumElements      = 0;

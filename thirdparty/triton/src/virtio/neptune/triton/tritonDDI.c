@@ -1095,10 +1095,11 @@ TRITON_LAYER_EXPORT HRESULT APIENTRY tritonGetCaps(
          * rasterization tier).  All three are backed by the host.  The
          * typed-UAV-load claim is backed per-format by UAV_READS in
          * tritonTranslateFormatSupport -- keep the two in sync. */
+        /* Do not advertise SHADER_ROVS when the underlying Vulkan driver
+         * (e.g. Turnip) does not expose VK_EXT_fragment_shader_interlock. */
         pCaps->Caps = D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X |
                       D3D11DDICAPS_SHADER_SPECIFIED_STENCIL_REF |
-                      D3D11DDICAPS_SHADER_TYPED_UAV_LOAD_ADDITIONAL_FORMATS |
-                      D3D11DDICAPS_SHADER_ROVS;
+                      D3D11DDICAPS_SHADER_TYPED_UAV_LOAD_ADDITIONAL_FORMATS;
         break;
     }
     case D3D11_1DDICAPS_D3D11_OPTIONS: {
@@ -1143,11 +1144,18 @@ TRITON_LAYER_EXPORT HRESULT APIENTRY tritonGetCaps(
          * mask and the runtime rejects the adapter (falling back to WARP).
          * The host backend satisfies 10.x as a subset of its 11.x support,
          * so report the contiguous range. */
+        /* Do NOT advertise D3D11_1DDI_3DPIPELINELEVEL_11_1: FL 11_1 mandates
+         * Target-Independent Rasterization (ForcedSampleCount = 4/8/16 on a
+         * single-sampled RTV). DXVK ignores ForcedSampleCount whenever an RTV
+         * is bound and Turnip/Adreno lacks mixed-sample rasterization, so DWM
+         * / Direct2D's 16x TIR path renderer (R16_UINT SV_Coverage + countbits
+         * * 0.0625) receives a 1-bit mask and renders vector/Lottie UI icons
+         * at 1/16 (6.25%) opacity. Capping at FL 11_0 keeps all D3D11.1 DDI
+         * features while routing D2D/DWM onto its analytical-AA FL 11_0 path. */
         pCaps->Caps =
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1) |
-            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0) |
-            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_11_1);
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0);
         break;
     }
     case D3DWDDM2_0DDICAPS_MEMORY_ARCHITECTURE: {
