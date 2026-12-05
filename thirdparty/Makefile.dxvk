@@ -279,11 +279,11 @@ $(BUILD_DIR)/dxvk-d3d11.a: $(D3D11_OBJS)
 $(BUILD_DIR)/dxvk-dxgi.a: $(DXGI_OBJS)
 	$(AR) rcs $@ $^
 
-$(BUILD_DIR)/%.o: $(DXVK_PATH)/%.cpp $(DXVK_SHADER_HEADERS) $(BUILD_DIR)/version.h $(BUILD_DIR)/buildenv.h | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: $(DXVK_PATH)/%.cpp $(DXVK_SHADER_HEADERS) $(BUILD_DIR)/buildenv.h | $(BUILD_DIR) $(BUILD_DIR)/version.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CFLAGS) $(CXXFLAGS) -c -o $@ $<
 
-$(BUILD_DIR)/%.o: $(DXVK_PATH)/%.c $(DXVK_SHADER_HEADERS) $(BUILD_DIR)/version.h $(BUILD_DIR)/buildenv.h | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: $(DXVK_PATH)/%.c $(DXVK_SHADER_HEADERS) $(BUILD_DIR)/buildenv.h | $(BUILD_DIR) $(BUILD_DIR)/version.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -303,13 +303,17 @@ $(BUILD_DIR)/%.h: $(DXVK_PATH)/%.geom | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(GLSLANG) $(GLSL_ARGS) -V --vn "$(basename $(notdir $<))" --depfile "$(BUILD_DIR)/$(basename $(notdir $<)).d" $< -o $@
 
-.PHONY:
+.PHONY: dxvk-version-force
 dxvk-version-force:
 
 # The persistent IR cache must change even for edits inside a dirty submodule.
 # The generator preserves the header timestamp when all inputs are unchanged.
-$(BUILD_DIR)/version.h: $(DXVK_PATH)/version.h.in thirdparty/gen_dxvk_version.py | $(BUILD_DIR)
+# Only the objects that embed DXVK_VERSION depend on it, so a source edit does
+# not force a full rebuild.
+$(BUILD_DIR)/version.h: $(DXVK_PATH)/version.h.in thirdparty/gen_dxvk_version.py dxvk-version-force | $(BUILD_DIR)
 	$(PYTHON) thirdparty/gen_dxvk_version.py --root $(DXVK_PATH) --output $@ --target "$(DXVK_TARGET)" --compiler "$(DXVK_COMPILER_VERSION)" --flags "$(CFLAGS) $(CXXFLAGS) $(GLSL_ARGS)"
+
+$(addprefix $(BUILD_DIR)/src/dxvk/,dxvk_shader_cache.o dxvk_instance.o hud/dxvk_hud_item.o): $(BUILD_DIR)/version.h
 
 $(BUILD_DIR)/buildenv.h: $(DXVK_PATH)/buildenv.h.in | $(BUILD_DIR)
 	sed "s#@BUILD_TARGET@#$(DXVK_TARGET)#; s#@BUILD_COMPILER@#$(DXVK_COMPILER)#; s#@BUILD_COMPILER_VERSION@#$(DXVK_COMPILER_VERSION)#;" $< > $@
