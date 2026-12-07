@@ -175,16 +175,21 @@ static HRESULT get_drm_context_type(HANDLE hRTAdapter, HANDLE hRTDevice, const D
 static HMODULE load_icd(const wchar_t *icd_name) {
     wchar_t umd_path[MAX_PATH];
     HMODULE umd_module = NULL;
+#if defined(__i386__) || defined(_M_ARM64EC) || defined(__arm64ec__)
+    /* The signed package contains ARM64, ARM64EC, and WoW x86 dependencies. */
 #if defined(__i386__)
-    /* The signed package contains both 64-bit and WoW dependencies. */
-    wchar_t wow_name[MAX_PATH];
+    static const wchar_t arch_suffix[] = L"_x86.dll";
+#else
+    static const wchar_t arch_suffix[] = L"_arm64ec.dll";
+#endif
+    wchar_t arch_name[MAX_PATH];
     const wchar_t *suffix = wcsrchr(icd_name, L'.');
     if (!suffix || wcscmp(suffix, L".dll") != 0) return NULL;
     size_t stem = suffix - icd_name;
-    if (stem + ARRAYSIZE(L"_x86.dll") > ARRAYSIZE(wow_name)) return NULL;
-    wmemcpy(wow_name, icd_name, stem);
-    wcscpy(wow_name + stem, L"_x86.dll");
-    icd_name = wow_name;
+    if (stem + ARRAYSIZE(arch_suffix) > ARRAYSIZE(arch_name)) return NULL;
+    wmemcpy(arch_name, icd_name, stem);
+    wcscpy(arch_name + stem, arch_suffix);
+    icd_name = arch_name;
 #endif
 
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
