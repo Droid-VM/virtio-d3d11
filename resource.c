@@ -715,6 +715,23 @@ void update_subresource(VIRTIO_WDDM_Device *device, ID3D11Resource *resource, D3
     }
 }
 
+static bool is_linear_present_copy_format(DXGI_FORMAT format) {
+    switch (format) {
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            return true;
+        default:
+            return false;
+    }
+}
+
 void APIENTRY virtio_wddm_create_resource(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATERESOURCE *pArgs, D3D10DDI_HRESOURCE hResource, D3D10DDI_HRTRESOURCE hRTResource) {
     VIRTIO_WDDM_Device *device = hDevice.pDrvPrivate;
     VIRTIO_WDDM_Resource *resource = hResource.pDrvPrivate;
@@ -763,11 +780,19 @@ void APIENTRY virtio_wddm_create_resource(D3D10DDI_HDEVICE hDevice, const D3D11D
     HRESULT hr = E_FAIL;
 
     /* Native-context memory cannot import a host GL texture. Present buffers
-     * use guest-backed linear images so the display side can consume the same
-     * pixels; ordinary shared images retain their optimal layout. */
+     * and 32bpp 2D shared surfaces (such as DXGI Desktop Duplication targets
+     * copied via KMD DxgkDdiPresent(Blt)) use guest-backed linear images so
+     * the KMD local-copy fast path can copy them directly without falling back
+     * to the unsupported virgl blit path (EINVAL on native DRM blobs). */
     VIRTIO_WDDM_Adapter *adapter = (void *)device->base.pAdapter;
-    bool linear_present = bind_present &&
-        (adapter->supported_capsets & VIRTIO_WDDM_CAPSET_MASK_DRM);
+    bool drm_native = !!(adapter->supported_capsets & VIRTIO_WDDM_CAPSET_MASK_DRM);
+    bool linear_present = bind_present && drm_native;
+    bool linear_shared = is_shared && drm_native &&
+        pArgs->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
+        pArgs->MipLevels == 1 && pArgs->ArraySize == 1 &&
+        pArgs->SampleDesc.Count == 1 &&
+        is_linear_present_copy_format(pArgs->Format);
+    bool linear_blob = linear_present || linear_shared;
     bool allocate_3d = (is_primary || is_present) && !linear_present;
 
     VERBOSE("%s: creating %s: %ux%u, format %u, bind %u (%u), misc %u (%u), map %u (%u), usage %u, primary desc %p, 3d %u, init %p => dev %p rt %p res %p", __FUNCTION__, resource_type_name(pArgs->ResourceDimension), resource->base.Width, resource->base.Height, pArgs->Format, pArgs->BindFlags, bind, pArgs->MiscFlags, misc, pArgs->MapFlags, cpu_access, pArgs->Usage, pArgs->pPrimaryDesc, allocate_3d, subresource_data, device, hRTResource.handle, resource);
@@ -923,8 +948,14 @@ void APIENTRY virtio_wddm_create_resource(D3D10DDI_HDEVICE hDevice, const D3D11D
         if (is_primary)
             virtio_wddm_runtime_alloc_scope.primary_desc = *pArgs->pPrimaryDesc;
         hr = create_shared_vk_image(device, &desc,
-            linear_present ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL,
+            linear_blob ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL,
             NULL, &d3d_create, &resource->memory, &resource->image, NULL);
+        if (FAILED(hr) && linear_blob && !linear_present) {
+            memset(&virtio_wddm_last_runtime_alloc, 0, sizeof(virtio_wddm_last_runtime_alloc));
+            linear_blob = false;
+            hr = create_shared_vk_image(device, &desc, VK_IMAGE_TILING_OPTIMAL,
+                NULL, &d3d_create, &resource->memory, &resource->image, NULL);
+        }
         virtio_wddm_runtime_alloc_scope = previous_scope;
         if (FAILED(hr)) {
             ERROR("%s: failed to create shared blob texture: 0x%08lx", __FUNCTION__, hr);
@@ -951,7 +982,7 @@ void APIENTRY virtio_wddm_create_resource(D3D10DDI_HDEVICE hDevice, const D3D11D
          * mapping of the same blob does not establish residency for this
          * allocation; otherwise WDDM rejects the present DMA buffer before it
          * reaches the KMD and marks the device hung. */
-        if (linear_present) {
+        if (linear_blob) {
             hr = make_resource_resident(device, resource->base.hKMAllocation);
             if (FAILED(hr)) {
                 tritonSetError(&device->base, hr);
@@ -972,7 +1003,7 @@ void APIENTRY virtio_wddm_create_resource(D3D10DDI_HDEVICE hDevice, const D3D11D
                 .dxgi_format = desc.Format,
             },
         };
-        if (linear_present) {
+        if (linear_blob) {
             VkImageSubresource subresource = {
                 .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
             };
