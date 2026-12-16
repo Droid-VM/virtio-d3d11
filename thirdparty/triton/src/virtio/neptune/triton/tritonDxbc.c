@@ -784,7 +784,7 @@ static UINT tritonCollectSigEntries(const void *pDdi, UINT cDdi, UINT stride,
         e->reg        = d.registerIdx;
         e->mask       = (UINT)(d.mask & 0x0Fu);
         e->compType   = d.componentType;
-        e->minPrec    = d.minPrecision;
+        e->minPrec    = (d.minPrecision == 2u) ? 1u : d.minPrecision;
         e->stream     = 0;
         e->name       = NULL;
         e->dxSysValue = 0;
@@ -861,7 +861,7 @@ static UINT tritonCollectSigEntries(const void *pDdi, UINT cDdi, UINT stride,
                 !((d.mask & 0x0Fu) & pDecl[i].mask))
                 continue;
             synthCompType = d.componentType;
-            synthMinPrec  = d.minPrecision;
+            synthMinPrec  = (d.minPrecision == 2u) ? 1u : d.minPrecision;
             break;
         }
         TritonSigEntry *e = &pOut[n++];
